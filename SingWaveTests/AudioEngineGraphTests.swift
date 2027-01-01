@@ -47,23 +47,43 @@ final class AudioEngineGraphTests: XCTestCase {
     }
 
     func testMicStereoGraphDoesNotThrowInvalidFormat10868() async throws {
-        _ = await AVAudioApplication.requestRecordPermission()
+        // Use a synthetic mono 1-channel source instead of hardware inputNode so CI never
+        // triggers a microphone permission prompt (which hangs headless Simulators).
         let (url, file) = try makeTestToneFile()
         let karaoke = KaraokeAudioEngine()
         _ = try? karaoke.loadAndPlay(fileURL: url, startAt: 0)
         karaoke.engine.stop()
         karaoke.musicPlayerStopForTest()
 
-        karaoke.rebuildConnections(fileFormat: file.processingFormat, includeMic: true)
-        karaoke.engine.prepare()
-        do {
-            try karaoke.engine.start()
-            XCTAssertTrue(karaoke.engine.isRunning)
-        } catch let error as NSError {
-            // -10868 is kAudioUnitErr_InvalidFormat — must NEVER happen with stereo bridge format.
-            XCTAssertNotEqual(error.code, -10868, "Mic stereo graph produced invalid format -10868: \(error)")
-            // Other errors (e.g. headless simulator mic permission) are tolerated.
+        guard let monoFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48000, channels: 1, interleaved: false),
+              let monoBuf = AVAudioPCMBuffer(pcmFormat: monoFmt, frameCapacity: 48000) else {
+            XCTFail("Cannot create mono test buffer")
+            return
         }
+        monoBuf.frameLength = 48000
+        if let ptr = monoBuf.floatChannelData {
+            for i in 0..<48000 { ptr[0][i] = sin(Float(i) * 0.05) * 0.2 }
+        }
+
+        let sourcePlayer = AVAudioPlayerNode()
+        karaoke.engine.attach(sourcePlayer)
+        sourcePlayer.scheduleBuffer(monoBuf, at: nil, options: .loops)
+        karaoke.rebuildConnections(
+            fileFormat: file.processingFormat,
+            includeMic: true,
+            micSourceOverride: sourcePlayer,
+            micSourceFormat: monoFmt
+        )
+        karaoke.engine.prepare()
+        try karaoke.engine.start()
+        XCTAssertTrue(karaoke.engine.isRunning)
+        sourcePlayer.play()
+
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertTrue(karaoke.engine.isRunning, "Engine with mic stereo bridge stopped unexpectedly")
+
+        sourcePlayer.stop()
+        karaoke.stopPlayback()
         karaoke.engine.stop()
     }
 }

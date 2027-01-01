@@ -140,11 +140,17 @@ final class KaraokeAudioEngine: NSObject {
     }
 
     /// Rebuild all graph edges from source to sink. MUST be called while `engine.isRunning == false`.
-    func rebuildConnections(fileFormat: AVAudioFormat?, includeMic: Bool) {
+    func rebuildConnections(
+        fileFormat: AVAudioFormat?,
+        includeMic: Bool,
+        micSourceOverride: AVAudioNode? = nil,
+        micSourceFormat: AVAudioFormat? = nil
+    ) {
         precondition(!engine.isRunning, "rebuildConnections must run while engine is stopped")
 
         // Disconnect every edge we own cleanly (engine is stopped).
         engine.disconnectNodeOutput(engine.inputNode)
+        if let override = micSourceOverride { engine.disconnectNodeOutput(override) }
         engine.disconnectNodeOutput(micInputMixer)
         engine.disconnectNodeOutput(micEQ)
         engine.disconnectNodeOutput(micReverb)
@@ -161,8 +167,12 @@ final class KaraokeAudioEngine: NSObject {
 
         // Mic chain: mixer converts mono + hardware sample rate to stereo outFmt before Reverb.
         if includeMic {
-            try? engine.inputNode.setVoiceProcessingEnabled(false)
-            engine.connect(engine.inputNode, to: micInputMixer, format: nil)
+            if let source = micSourceOverride {
+                engine.connect(source, to: micInputMixer, format: micSourceFormat)
+            } else {
+                try? engine.inputNode.setVoiceProcessingEnabled(false)
+                engine.connect(engine.inputNode, to: micInputMixer, format: nil)
+            }
             engine.connect(micInputMixer, to: micEQ, format: outFmt)
             engine.connect(micEQ, to: micReverb, format: outFmt)
             engine.connect(micReverb, to: micDelay, format: outFmt)
