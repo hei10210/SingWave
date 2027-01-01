@@ -15,7 +15,7 @@ struct LyricWord: Identifiable, Equatable {
 
     var end: TimeInterval { start + max(duration, 0.05) }
 
-    var progress: (currentTime: TimeInterval) -> Double {
+    var progress: (TimeInterval) -> Double {
         return { t in
             if t < self.start { return 0 }
             if t >= self.end { return 1 }

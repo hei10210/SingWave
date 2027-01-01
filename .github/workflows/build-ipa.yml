@@ -21,7 +21,14 @@ jobs:
           swift --version
 
       - name: Install XcodeGen
-        run: brew install xcodegen
+        run: |
+          mkdir -p /tmp/xg
+          curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip -o /tmp/xg/xcodegen.zip
+          unzip -o /tmp/xg/xcodegen.zip -d /tmp/xg/unpacked >/dev/null
+          BIN=$(find /tmp/xg/unpacked -type f -name xcodegen | head -n 1)
+          chmod +x "$BIN"
+          sudo mv "$BIN" /usr/local/bin/xcodegen
+          xcodegen --version
 
       - name: Generate Xcode project
         run: xcodegen generate
@@ -70,5 +77,9 @@ jobs:
           gh release view v1.0.0 --repo "${{ github.repository }}" >/dev/null 2>&1 || \
             gh release create v1.0.0 --repo "${{ github.repository }}" \
               --title "声浪K歌 v1.0.0 (SingWave)" \
-              --notes "原生 SwiftUI K 歌 IPA（未签名，用 SideStore / LiveContainer / iloader 自签后安装）。\n\n- 麦克风 10 段均衡器、混响、回声、人声/伴奏独立音量，实时混合伴奏输出到蓝牙音箱（A2DP 高音质）\n- 参考 Folia 实现的 QQ 音乐数据链路：匿名 musicu 搜索 + QRC 逐字歌词解密 + 直连匿名播放链接，另支持 Folia qq-music-api 后端扫码登录与 VIP 音质\n- 伴奏升降调（-6~+6 半音）、清唱模式、歌词逐字高亮与点击跳转"
+              --notes "原生 SwiftUI K 歌 IPA（未签名，用 SideStore / LiveContainer / iloader 自签后安装）。
+
+- 麦克风 10 段均衡器、混响、回声、人声/伴奏独立音量，实时混合伴奏输出到蓝牙音箱（A2DP 高音质）
+- 参考 Folia 实现的 QQ 音乐数据链路：匿名 musicu 搜索 + QRC 逐字歌词解密 + 直连匿名播放链接，另支持 qq-music-api 后端扫码登录与 VIP 音质
+- 伴奏升降调（-6~+6 半音）、清唱模式、歌词逐字高亮与点击跳转"
           gh release upload v1.0.0 build/SingWaveKaraoke-unsigned.ipa --repo "${{ github.repository }}" --clobber
