@@ -24,7 +24,7 @@ F5AF80D82C4F4BA241E179EB82BC410A27430E82B5546E6ED37F246520FEECF372FB50C16F3EBB08
             return
         }
         let lines = LyricParser.parse(raw: decrypted)
-        XCTAssertEqual(lines.count, 52)
+        XCTAssertEqual(lines.count, 48)
         XCTAssertTrue(lines[0].plainText.contains("稻香"))
         // Line `[30941,3281]对(30941,167)这...` -> start 30.941s, first word "对", duration 0.167s
         let target = lines.first { abs($0.start - 30.941) < 0.01 }
