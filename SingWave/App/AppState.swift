@@ -247,7 +247,9 @@ final class AppState: ObservableObject {
         if !isToplist, let cached = playlistSongsCache[pid] {
             return (fallbackTitle, cached)
         }
-        let result = await network.fetchPlaylistSongs(pid: pid, isToplist: isToplist, backend: activeBackendForPlayback)
+        guard let result = try? await network.fetchPlaylistSongs(pid: pid, isToplist: isToplist, backend: activeBackendForPlayback) else {
+            return (fallbackTitle, [])
+        }
         if !result.songs.isEmpty, !isToplist {
             playlistSongsCache[pid] = result.songs
         }

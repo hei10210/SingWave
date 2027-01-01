@@ -298,7 +298,7 @@ final class KaraokeAudioEngine: NSObject {
 
     func setDelay(enabled: Bool, delayTime: Double, feedback: Double, mix: Double) {
         micDelay.bypass = !enabled || mix <= 0.5
-        micDelay.delayTime = Float(max(0.01, min(0.5, delayTime)))
+        micDelay.delayTime = max(0.01, min(0.5, delayTime))
         micDelay.feedback = Float(max(0, min(80, feedback)))
         micDelay.wetDryMix = Float(max(0, min(100, mix)))
     }
@@ -363,10 +363,8 @@ final class KaraokeAudioEngine: NSObject {
             file,
             startingFrame: startFrame,
             frameCount: count,
-            at: nil,
-            options: [],
-            completionCallbackType: .dataPlayedBack
-        ) { [weak self] _ in
+            at: nil
+        ) { [weak self] in
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 guard generation == self.playGeneration, self.playing else { return }
