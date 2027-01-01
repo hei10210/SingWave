@@ -1,0 +1,10 @@
+# macOS / Xcode
+.DS_Store
+build/
+DerivedData/
+*.xcworkspace/
+*.xcodeproj/
+xcuserdata/
+*.xcuserstate
+.env
+*.log
