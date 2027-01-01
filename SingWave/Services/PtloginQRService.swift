@@ -4,6 +4,14 @@ struct DirectQMCredential: Codable, Equatable {
     let uin: String
     let musicid: String
     let musickey: String
+    let encryptUin: String?
+
+    init(uin: String, musicid: String, musickey: String, encryptUin: String? = nil) {
+        self.uin = uin
+        self.musicid = musicid
+        self.musickey = musickey
+        self.encryptUin = encryptUin
+    }
 
     var cookieHeader: String {
         "uin=\(uin); qqmusic_uin=\(uin); qm_keyst=\(musickey); qqmusic_key=\(musickey)"
@@ -373,6 +381,14 @@ actor PtloginQRService {
         guard !musickey.isEmpty, !uin.isEmpty, uin.allSatisfy({ $0.isNumber && $0.isASCII }) else {
             throw QQServiceError.badResponse("未拿到有效的音乐会员凭证")
         }
-        return DirectQMCredential(uin: uin, musicid: musicid.isEmpty ? uin : musicid, musickey: musickey)
+        let enc1 = jStr(cred["encryptUin"])
+        let enc2 = enc1.isEmpty ? jStr(cred["encrypt_uin"]) : enc1
+        let encryptUin = enc2.isEmpty ? jStr(cred["str_encrypt_uin"]) : enc2
+        return DirectQMCredential(
+            uin: uin,
+            musicid: musicid.isEmpty ? uin : musicid,
+            musickey: musickey,
+            encryptUin: encryptUin.isEmpty ? nil : encryptUin
+        )
     }
 }

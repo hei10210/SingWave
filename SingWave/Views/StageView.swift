@@ -74,11 +74,11 @@ struct StageView: View {
                 HStack(spacing: 6) {
                     Image(systemName: player.isBluetoothOutput ? "hifispeaker.fill" : "speaker.wave.2.fill")
                         .font(.system(size: 11))
-                    Text(player.currentSong?.artistText ?? player.routeName)
-                        .font(.system(size: 13))
+                    Text(player.routeName)
+                        .font(.system(size: 12.5, weight: .medium))
                         .lineLimit(1)
                 }
-                .foregroundStyle(Theme.cyan.opacity(0.9))
+                .foregroundStyle(Theme.cyan.opacity(0.95))
             }
             Spacer()
             if !player.lyrics.isEmpty {
@@ -86,6 +86,9 @@ struct StageView: View {
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(.white.opacity(0.45))
             }
+            SystemRoutePicker(tint: .white)
+                .frame(width: 38, height: 38)
+                .background(Color.white.opacity(0.1), in: Circle())
             Button {
                 showQueue = true
             } label: {

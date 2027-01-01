@@ -42,7 +42,7 @@ final class PlayerController: ObservableObject {
     @Published var delayMix: Double { didSet { applyDelay(); scheduleSave() } }
     @Published var lyricOffset: Double { didSet { scheduleSave() } }
     @Published var quality: String { didSet { scheduleSave() } }
-    @Published var preferBluetoothMic: Bool { didSet { audioEngine.refreshMicChain(); scheduleSave() } }
+    @Published var preferBluetoothMic: Bool { didSet { audioEngine.refreshMicChain(preferBluetoothMic: preferBluetoothMic); scheduleSave() } }
     @Published var micMuted: Bool { didSet { applyMicVolume(); scheduleSave() } }
     @Published var clearVoiceMode: Bool { didSet { applyMusicVolume(); scheduleSave() } }
     @Published var forceSpeakerOutput: Bool { didSet { audioEngine.forceSpeaker(forceSpeakerOutput); refreshRouteInfo(); scheduleSave() } }
@@ -109,6 +109,16 @@ final class PlayerController: ObservableObject {
         audioEngine.onSpectrum = { [weak self] bars in self?.spectrum = bars }
         audioEngine.onTrackFinished = { [weak self] in self?.handleTrackFinished() }
         audioEngine.onRouteChanged = { [weak self] in self?.refreshRouteInfo() }
+        audioEngine.onPlaybackError = { [weak self] message in
+            guard let self = self else { return }
+            self.isPlaying = false
+            self.toastMessage = message
+        }
+        audioEngine.onPlaybackInterrupted = { [weak self] in
+            guard let self = self else { return }
+            self.isPlaying = false
+            self.toastMessage = "音频被系统打断，点播放可恢复"
+        }
 
         applyAudioParameters()
         startPositionTimer()
@@ -235,7 +245,7 @@ final class PlayerController: ObservableObject {
             userPaused = false
             // If engine lost state, reload.
             audioEngine.resume()
-            isPlaying = true
+            isPlaying = audioEngine.isActivelyPlaying
             updateNowPlayingInfo()
         }
     }
@@ -309,7 +319,7 @@ final class PlayerController: ObservableObject {
                 guard self.loadGeneration == gen else { return }
 
                 _ = await micGrantedTask
-                self.audioEngine.refreshMicChain()
+                self.audioEngine.refreshMicChain(preferBluetoothMic: self.preferBluetoothMic)
 
                 try self.audioEngine.loadAndPlay(fileURL: localURL, startAt: 0)
                 self.applyAudioParameters()
@@ -392,9 +402,13 @@ final class PlayerController: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
                 if self.isPlaying {
-                    let p = self.audioEngine.currentPosition
-                    self.position = p
-                    if self.duration <= 0, let song = self.currentSong { self.duration = song.duration }
+                    if !self.audioEngine.isEngineRunning {
+                        self.isPlaying = false
+                        self.toastMessage = "音频引擎已停止，点播放恢复"
+                    } else {
+                        self.position = self.audioEngine.currentPosition
+                        if self.duration <= 0, let song = self.currentSong { self.duration = song.duration }
+                    }
                 }
             }
         }

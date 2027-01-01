@@ -1,201 +1,136 @@
 import Foundation
 import AVFoundation
-import UIKit
 
-struct EQPreset: Identifiable {
-    let id: Int
-    let name: String
-    let bands: [Double]
-    let reverbPreset: Int?
-    let reverbMix: Double?
+enum KaraokeAudioError: LocalizedError {
+    case sessionFailed(String)
+    case engineStartFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .sessionFailed(let msg): return msg
+        case .engineStartFailed(let msg): return msg
+        }
+    }
 }
 
-let micEQPresets: [EQPreset] = [
-    EQPreset(id: 0, name: "原声", bands: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], reverbPreset: nil, reverbMix: nil),
-    EQPreset(id: 1, name: "甜美人声", bands: [-2, -1, 0, 1, 2, 3, 4, 4, 3, 2], reverbPreset: 3, reverbMix: 24),
-    EQPreset(id: 2, name: "磁性低音", bands: [4, 4, 3, 1, 0, -1, 1, 2, 1, 0], reverbPreset: 1, reverbMix: 20),
-    EQPreset(id: 3, name: "KTV 包厢", bands: [3, 2, 0, -1, 1, 2, 3, 3, 2, 1], reverbPreset: 4, reverbMix: 32),
-    EQPreset(id: 4, name: "清澈透亮", bands: [0, 0, -1, -1, 0, 2, 3, 4, 4, 3], reverbPreset: 1, reverbMix: 22),
-    EQPreset(id: 5, name: "摇滚现场", bands: [4, 3, 2, 0, -1, 1, 2, 3, 4, 4], reverbPreset: 3, reverbMix: 18)
-]
-
-let musicEQPresets: [EQPreset] = [
-    EQPreset(id: 0, name: "原声", bands: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], reverbPreset: nil, reverbMix: nil),
-    EQPreset(id: 1, name: "流行", bands: [2, 1, 0, -1, 1, 3, 3, 2, 2, 1], reverbPreset: nil, reverbMix: nil),
-    EQPreset(id: 2, name: "摇滚", bands: [4, 3, 2, 0, -1, 1, 2, 3, 4, 4], reverbPreset: nil, reverbMix: nil),
-    EQPreset(id: 3, name: "古典大厅", bands: [2, 1, 0, 0, 1, 1, 2, 3, 2, 2], reverbPreset: nil, reverbMix: nil),
-    EQPreset(id: 4, name: "重低音", bands: [5, 4, 3, 1, 0, -1, -1, 0, 1, 1], reverbPreset: nil, reverbMix: nil)
-]
-
-struct ReverbPresetOption: Identifiable {
-    let id: Int
-    let name: String
-    let preset: AVAudioUnitReverbPreset
-    let defaultMix: Float
-}
-
-let reverbPresetItems: [ReverbPresetOption] = [
-    ReverbPresetOption(id: 0, name: "关闭", preset: .smallRoom, defaultMix: 0),
-    ReverbPresetOption(id: 1, name: "小房间", preset: .smallRoom, defaultMix: 20),
-    ReverbPresetOption(id: 2, name: "录音棚", preset: .mediumRoom, defaultMix: 26),
-    ReverbPresetOption(id: 3, name: "KTV 包厢", preset: .largeRoom, defaultMix: 32),
-    ReverbPresetOption(id: 4, name: "音乐厅", preset: .largeHall, defaultMix: 38),
-    ReverbPresetOption(id: 5, name: "教堂混响", preset: .cathedral, defaultMix: 45)
-]
-
+/// Real-time karaoke mixer:
+///  - Music: AVAudioPlayerNode -> TimePitch (key shift) -> 10-band EQ -> MusicVolume -> mainMixer
+///  - Mic:   inputNode -> MicEQ -> Reverb -> Delay -> MicVolume -> mainMixer
+/// Design rules learned from device testing:
+///  1. `setPreferredIOBufferDuration` failure on Bluetooth A2DP must NEVER skip `setActive(true)`.
+///  2. Never install a tap on `mainMixerNode` (known to stall output with hardware input attached).
+///  3. Connect `inputNode` with `format: nil` and build mic chain idempotently (not rebuilt per song).
+///  4. Engine start errors are thrown / reported, never swallowed while UI pretends to play.
+///  5. Playback position comes from real rendered frames (`lastRenderTime`/`playerTime`).
 final class KaraokeAudioEngine: NSObject {
-    private let engine = AVAudioEngine()
+    let engine = AVAudioEngine()
+
+    // Music chain
     private let musicPlayer = AVAudioPlayerNode()
     private let musicTimePitch = AVAudioUnitTimePitch()
     private let musicEQ = AVAudioUnitEQ(numberOfBands: 10)
     private let musicGainMixer = AVAudioMixerNode()
 
+    // Mic chain
     private let micEQ = AVAudioUnitEQ(numberOfBands: 10)
     private let micReverb = AVAudioUnitReverb()
     private let micDelay = AVAudioUnitDelay()
     private let micGainMixer = AVAudioMixerNode()
 
-    private let eqFrequencies: [Float] = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
-
-    private var micChainConnected = false
-    private var currentFile: AVAudioFile?
-    private var fileSampleRate: Double = 44100
-    private var playGeneration: Int = 0
-
+    private var audioFile: AVAudioFile?
+    private var duration: TimeInterval = 0
     private var anchorPosition: TimeInterval = 0
     private var anchorHostTime: TimeInterval = 0
     private var playing = false
+    private var loadGeneration: UInt64 = 0
+    private var generationLock = NSLock()
 
+    private var micInputConnected = false
     private var tapsInstalled = false
-    private var lastMeterTime: TimeInterval = 0
+    private var currentPreferBluetoothMic = false
+    private var currentPitchCents: Float = 0
+    private var currentMusicBands: [Double] = Array(repeating: 0, count: 10)
+    private var currentMicBands: [Double] = Array(repeating: 0, count: 10)
+    private var currentReverbRaw = 0
+    private var lastAppliedReverbPresetRaw: Int = -1
 
-    // Published to UI on main thread
+    var onTrackFinished: (() -> Void)?
     var onMicLevel: ((Float) -> Void)?
     var onSpectrum: (([Float]) -> Void)?
-    var onTrackFinished: (() -> Void)?
     var onRouteChanged: (() -> Void)?
+    var onPlaybackError: ((String) -> Void)?
+    var onPlaybackInterrupted: (() -> Void)?
 
-    private(set) var isBluetoothOutput = false
-    private(set) var routeName = "扬声器"
+    private let eqFrequencies: [Float] = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
 
     override init() {
         super.init()
-        setupEQ(micEQ)
-        setupEQ(musicEQ)
-        micReverb.loadFactoryPreset(.mediumRoom)
-        micReverb.wetDryMix = 22
-        micReverb.bypass = false
-
-        micDelay.delayTime = 0.18
-        micDelay.feedback = 25
-        micDelay.lowPassCutoff = 7000
-        micDelay.wetDryMix = 20
-        micDelay.bypass = true
-
-        musicTimePitch.pitch = 0
-        musicTimePitch.rate = 1
-        musicTimePitch.overlap = 8
-        musicTimePitch.bypass = true
-
-        musicGainMixer.outputVolume = 1.0
-        micGainMixer.outputVolume = 1.0
-
-        attachNodes()
-        connectMusicStaticChain()
-
-        NotificationCenter.default.addObserver(self, selector: #selector(handleRouteChange(_:)), name: AVAudioSession.routeChangeNotification, object: nil)
-        NotificationCenter.default.addObserver(self, selector: #selector(handleInterruption(_:)), name: AVAudioSession.interruptionNotification, object: nil)
-        NotificationCenter.default.addObserver(self, selector: #selector(handleMediaReset(_:)), name: AVAudioSession.mediaServicesWereResetNotification, object: nil)
+        setupMusicChainOnce()
+        setupMicDownstreamOnce()
+        configureEQNodes()
+        applyReverbPreset()
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(handleRouteChange(_:)),
+            name: AVAudioSession.routeChangeNotification, object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(handleInterruption(_:)),
+            name: AVAudioSession.interruptionNotification, object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(handleConfigurationChange(_:)),
+            name: NSNotification.Name.AVAudioEngineConfigurationChange, object: engine
+        )
     }
 
     deinit {
         NotificationCenter.default.removeObserver(self)
     }
 
-    private func setupEQ(_ eq: AVAudioUnitEQ) {
-        for i in 0..<10 {
-            eq.bands[i].filterType = .parametric
-            eq.bands[i].frequency = eqFrequencies[i]
-            eq.bands[i].bandwidth = 1.0
-            eq.bands[i].gain = 0
-            eq.bands[i].bypass = false
-        }
-        eq.globalGain = 0
-    }
+    // MARK: - Static graph (built once)
 
-    private func attachNodes() {
+    private func setupMusicChainOnce() {
+        let main = engine.mainMixerNode
         engine.attach(musicPlayer)
         engine.attach(musicTimePitch)
         engine.attach(musicEQ)
         engine.attach(musicGainMixer)
+        engine.connect(musicTimePitch, to: musicEQ, format: nil)
+        engine.connect(musicEQ, to: musicGainMixer, format: nil)
+        engine.connect(musicGainMixer, to: main, format: nil)
+        musicGainMixer.outputVolume = 0.85
+        musicTimePitch.bypass = true
+        main.outputVolume = 1.0
+    }
 
+    private func setupMicDownstreamOnce() {
         engine.attach(micEQ)
         engine.attach(micReverb)
         engine.attach(micDelay)
         engine.attach(micGainMixer)
-    }
-
-    private func connectMusicStaticChain() {
-        // Input edge to musicPlayer is (re)connected per file sample rate; downstream uses nil format.
-        engine.connect(musicTimePitch, to: musicEQ, format: nil)
-        engine.connect(musicEQ, to: musicGainMixer, format: nil)
-        engine.connect(musicGainMixer, to: engine.mainMixerNode, format: nil)
-    }
-
-    // MARK: - Session & routing
-
-    func configureSession(preferBluetoothMic: Bool = false) {
-        let session = AVAudioSession.sharedInstance()
-        do {
-            try session.setCategory(.playAndRecord, mode: .default, options: [.allowBluetoothA2DP, .allowAirPlay, .defaultToSpeaker])
-            try session.setPreferredIOBufferDuration(0.02)
-            try session.setActive(true, options: .notifyOthersOnDeactivation)
-
-            if !preferBluetoothMic, let builtIn = session.availableInputs?.first(where: { $0.portType == .builtInMic }) {
-                try? session.setPreferredInput(builtIn)
-            }
-        } catch {
-            print("[Audio] Session config error: \(error.localizedDescription)")
-        }
-        updateRouteInfo()
-    }
-
-    func ensureMicChain(preferBluetoothMic: Bool = false) {
-        configureSession(preferBluetoothMic: preferBluetoothMic)
-        guard AVAudioSession.sharedInstance().recordPermission == .granted else {
-            installTapsIfNeeded()
-            startEngineIfNeeded()
-            return
-        }
-        let inputNode = engine.inputNode
-        engine.disconnectNodeOutput(micEQ)
-        // Rebuild mic chain cleanly from inputNode onward.
-        engine.disconnectNodeInput(micEQ)
-
-        var format = inputNode.outputFormat(forBus: 0)
-        if format.channelCount == 0 || format.sampleRate <= 0 {
-            format = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 1)!
-        }
-
-        engine.connect(inputNode, to: micEQ, format: format)
         engine.connect(micEQ, to: micReverb, format: nil)
         engine.connect(micReverb, to: micDelay, format: nil)
         engine.connect(micDelay, to: micGainMixer, format: nil)
         engine.connect(micGainMixer, to: engine.mainMixerNode, format: nil)
-        micChainConnected = true
-
-        installTapsIfNeeded()
-        startEngineIfNeeded()
+        micGainMixer.outputVolume = 1.0
+        micDelay.bypass = true
     }
 
-    func startEngineIfNeeded() {
-        if !engine.isRunning {
-            engine.prepare()
-            do {
-                try engine.start()
-            } catch {
-                print("[Audio] Engine start error: \(error.localizedDescription)")
-            }
+    private func configureEQNodes() {
+        for (index, freq) in eqFrequencies.enumerated() {
+            let band = micEQ.bands[index]
+            band.filterType = .parametric
+            band.frequency = freq
+            band.bandwidth = 1.0
+            band.gain = 0
+            band.bypass = false
+
+            let mBand = musicEQ.bands[index]
+            mBand.filterType = .parametric
+            mBand.frequency = freq
+            mBand.bandwidth = 1.0
+            mBand.gain = 0
+            mBand.bypass = false
         }
     }
 
@@ -204,179 +139,195 @@ final class KaraokeAudioEngine: NSObject {
         tapsInstalled = true
 
         micGainMixer.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
-            guard let self = self else { return }
-            let rms = Self.rmsLevel(buffer: buffer)
-            let now = Date().timeIntervalSince1970
-            guard now - self.lastMeterTime >= 0.03 else { return }
-            self.lastMeterTime = now
-            let level = min(1.0, rms * 3.0)
-            DispatchQueue.main.async {
-                self.onMicLevel?(level)
+            guard let self = self, let data = buffer.floatChannelData else { return }
+            let count = Int(buffer.frameLength)
+            guard count > 0 else { return }
+            var sum: Float = 0
+            let channels = Int(buffer.format.channelCount)
+            for ch in 0..<max(1, channels) {
+                let ptr = data[ch]
+                for i in 0..<count { sum += ptr[i] * ptr[i] }
+            }
+            let rms = sqrtf(sum / Float(count * max(1, channels)))
+            DispatchQueue.main.async { self.onMicLevel?(min(1.0, rms * 6.0)) }
+        }
+
+        // Spectrum from music output bus (never from mainMixerNode!) via Goertzel band energies.
+        var spectrumCacheSR: Double = 0
+        var coeffs: [Double] = []
+        let spectrumFreqs: [Double] = [40, 70, 120, 180, 260, 380, 550, 800, 1100, 1600, 2300, 3200, 4500, 6500, 9500, 13000]
+        musicGainMixer.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
+            guard let self = self, let data = buffer.floatChannelData else { return }
+            let count = Int(buffer.frameLength)
+            guard count > 0 else { return }
+            let sampleRate = buffer.format.sampleRate
+            if spectrumCacheSR != sampleRate || coeffs.isEmpty {
+                spectrumCacheSR = sampleRate
+                coeffs = spectrumFreqs.map { 2 * cos(2 * Double.pi * min(sampleRate * 0.45, $0) / sampleRate) }
+            }
+            let ptr = data[0]
+            let stride = count > 1024 ? 2 : 1
+            let n = count / stride
+            var bars = [Float](repeating: 0, count: 16)
+            for b in 0..<16 {
+                let c = coeffs[b]
+                var s1 = 0.0, s2 = 0.0
+                var idx = 0
+                for _ in 0..<n {
+                    let s0 = Double(ptr[idx]) + c * s1 - s2
+                    s2 = s1
+                    s1 = s0
+                    idx += stride
+                }
+                let power = s1 * s1 + s2 * s2 - c * s1 * s2
+                let mag = sqrt(max(0, power)) / Double(max(1, n))
+                bars[b] = min(1.0, Float(pow(mag, 0.75)) * 2.6)
+            }
+            DispatchQueue.main.async { self.onSpectrum?(bars) }
+        }
+    }
+
+    // MARK: - Session & Engine lifecycle
+
+    private func configureSession(preferBluetoothMic: Bool) throws {
+        let session = AVAudioSession.sharedInstance()
+        let micGranted = session.recordPermission == .granted
+        let category: AVAudioSession.Category = micGranted ? .playAndRecord : .playback
+        let options: AVAudioSession.CategoryOptions = micGranted
+            ? [.allowBluetoothA2DP, .allowAirPlay, .defaultToSpeaker]
+            : [.allowBluetoothA2DP, .allowAirPlay, .defaultToSpeaker]
+
+        do {
+            try session.setCategory(category, mode: .default, options: options)
+        } catch {
+            throw KaraokeAudioError.sessionFailed("设置音频会话失败：\(error.localizedDescription)")
+        }
+
+        // Non-fatal: many Bluetooth speakers reject 20ms IO buffer request.
+        // Previously `try` here jumped over `setActive(true)` and caused 100% silence.
+        try? session.setPreferredIOBufferDuration(0.02)
+
+        do {
+            try session.setActive(true, options: .notifyOthersOnDeactivation)
+        } catch {
+            // Retry plain setActive once (interruption settling).
+            do {
+                try session.setActive(true)
+            } catch {
+                throw KaraokeAudioError.sessionFailed("激活音频输出失败：\(error.localizedDescription)")
             }
         }
 
-        engine.mainMixerNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
-            guard let self = self else { return }
-            let bars = Self.simpleBands(buffer: buffer, count: 14)
-            DispatchQueue.main.async {
-                self.onSpectrum?(bars)
+        if micGranted && !preferBluetoothMic, let builtIn = session.availableInputs?.first(where: { $0.portType == .builtInMic }) {
+            try? session.setPreferredInput(builtIn)
+        }
+    }
+
+    private func ensureMicChain() {
+        let micGranted = AVAudioSession.sharedInstance().recordPermission == .granted
+        if micInputConnected && !micGranted {
+            // Permission revoked: disconnect input node only, keep downstream chain intact.
+            engine.disconnectNodeInput(micEQ)
+            micInputConnected = false
+            return
+        }
+        guard micGranted, !micInputConnected else { return }
+        // `format: nil` lets AVAudioEngine use native hardware input format and insert conversion.
+        engine.connect(engine.inputNode, to: micEQ, format: nil)
+        micInputConnected = true
+    }
+
+    private func startEngineIfNeeded() throws {
+        installTapsIfNeeded()
+        guard !engine.isRunning else { return }
+        engine.prepare()
+        do {
+            try engine.start()
+        } catch {
+            // Clean restart once on configuration change failure
+            engine.stop()
+            engine.prepare()
+            do {
+                try engine.start()
+            } catch {
+                throw KaraokeAudioError.engineStartFailed("音频引擎启动失败：\(error.localizedDescription)")
             }
         }
-    }
-
-    private static func rmsLevel(buffer: AVAudioPCMBuffer) -> Float {
-        guard let channelData = buffer.floatChannelData else { return 0 }
-        let frames = Int(buffer.frameLength)
-        guard frames > 0 else { return 0 }
-        let ptr = channelData[0]
-        var sum: Float = 0
-        let stride = max(1, frames / 512)
-        var count: Float = 0
-        var i = 0
-        while i < frames {
-            let s = ptr[i]
-            sum += s * s
-            count += 1
-            i += stride
+        guard engine.isRunning else {
+            throw KaraokeAudioError.engineStartFailed("音频引擎未能进入运行状态")
         }
-        return sqrt(sum / max(count, 1))
     }
 
-    private static func simpleBands(buffer: AVAudioPCMBuffer, count: Int) -> [Float] {
-        guard let channelData = buffer.floatChannelData else { return Array(repeating: 0, count: count) }
-        let frames = Int(buffer.frameLength)
-        guard frames > count else { return Array(repeating: 0, count: count) }
-        let ptr = channelData[0]
-        var result = [Float](repeating: 0, count: count)
-        let chunk = frames / count
-        for b in 0..<count {
-            var peak: Float = 0
-            // Energy decays faster for higher pseudo-bands via subsampling to give multi-band feel
-            let step = max(1, b / 3)
-            var j = b * chunk
-            while j < min(frames, (b + 1) * chunk) {
-                let v = abs(ptr[j])
-                if v > peak { peak = v }
-                j += step
+    var isEngineRunning: Bool { engine.isRunning }
+    var isActivelyPlaying: Bool { playing && engine.isRunning }
+
+    func refreshMicChain(preferBluetoothMic: Bool? = nil) {
+        if let prefer = preferBluetoothMic { currentPreferBluetoothMic = prefer }
+        do {
+            try configureSession(preferBluetoothMic: currentPreferBluetoothMic)
+            if micInputConnected || AVAudioSession.sharedInstance().recordPermission == .granted {
+                let wasRunning = engine.isRunning
+                if wasRunning { engine.stop() }
+                if micInputConnected {
+                    engine.disconnectNodeInput(micEQ)
+                    micInputConnected = false
+                }
+                ensureMicChain()
+                if wasRunning {
+                    engine.prepare()
+                    try engine.start()
+                }
             }
-            result[b] = min(1.0, peak * (1.6 - Float(b) * 0.05))
-        }
-        return result
-    }
-
-    // MARK: - Parameters
-
-    func setMicEQ(bands: [Double]) {
-        for i in 0..<min(10, bands.count) {
-            micEQ.bands[i].gain = Float(bands[i])
+            onRouteChanged?()
+        } catch {
+            onPlaybackError?(error.localizedDescription)
         }
     }
 
-    func setMusicEQ(bands: [Double]) {
-        for i in 0..<min(10, bands.count) {
-            musicEQ.bands[i].gain = Float(bands[i])
-        }
-    }
-
-    func setMicVolume(_ value: Double) {
-        micGainMixer.outputVolume = Float(max(0, min(3.0, value)))
-    }
-
-    func setMusicVolume(_ value: Double) {
-        musicGainMixer.outputVolume = Float(max(0, min(2.0, value)))
-    }
-
-    func setPitch(semitones: Double) {
-        let clamped = max(-12, min(12, semitones))
-        musicTimePitch.pitch = Float(clamped * 100.0)
-        musicTimePitch.bypass = abs(clamped) < 0.01
-    }
-
-    func setReverb(presetRawValue: Int, wetMix: Double) {
-        if presetRawValue <= 0 || wetMix <= 0.5 {
-            micReverb.bypass = true
-        } else {
-            micReverb.bypass = false
-            let preset = reverbPresetItems.first(where: { $0.id == presetRawValue })?.preset ?? .largeRoom
-            micReverb.loadFactoryPreset(preset)
-            micReverb.wetDryMix = Float(max(0, min(100, wetMix)))
-        }
-    }
-
-    func setDelay(enabled: Bool, delayTime: Double, feedback: Double, mix: Double) {
-        micDelay.bypass = !enabled || mix <= 0.5
-        micDelay.delayTime = max(0.01, min(0.5, delayTime))
-        micDelay.feedback = Float(max(0, min(80, feedback)))
-        micDelay.wetDryMix = Float(max(0, min(100, mix)))
-    }
-
-    // MARK: - Playback
-
-    var currentPosition: TimeInterval {
-        guard playing else { return anchorPosition }
-        let elapsed = (ProcessInfo.processInfo.systemUptime - anchorHostTime)
-        return anchorPosition + elapsed
-    }
+    // MARK: - Playback controls
 
     func loadAndPlay(fileURL: URL, startAt: TimeInterval = 0) throws {
-        playGeneration += 1
-        let gen = playGeneration
+        generationLock.lock()
+        loadGeneration &+= 1
+        let gen = loadGeneration
+        generationLock.unlock()
 
-        ensureMicChainIfMissing()
-        musicPlayer.stop()
+        try configureSession(preferBluetoothMic: currentPreferBluetoothMic)
+        ensureMicChain()
 
         let file = try AVAudioFile(forReading: fileURL)
-        currentFile = file
-        fileSampleRate = file.processingFormat.sampleRate
+        let fileSampleRate = file.processingFormat.sampleRate > 0 ? file.processingFormat.sampleRate : file.fileFormat.sampleRate
+        duration = Double(file.length) / max(1, fileSampleRate)
 
+        musicPlayer.stop()
         engine.disconnectNodeOutput(musicPlayer)
         engine.connect(musicPlayer, to: musicTimePitch, format: file.processingFormat)
 
-        startEngineIfNeeded()
-        scheduleCurrentSegment(from: startAt, generation: gen)
-        musicPlayer.play()
+        try startEngineIfNeeded()
+
+        audioFile = file
         anchorPosition = startAt
+        scheduleSegment(from: startAt, gen: gen)
+        musicPlayer.play()
         anchorHostTime = ProcessInfo.processInfo.systemUptime
         playing = true
-        updateRouteInfo()
     }
 
-    private func ensureMicChainIfMissing() {
-        if AVAudioSession.sharedInstance().recordPermission != .granted {
-            startEngineIfNeeded()
-            return
-        }
-        if !micChainConnected {
-            ensureMicChain()
-        } else {
-            startEngineIfNeeded()
-        }
-    }
-
-    func refreshMicChain() {
-        ensureMicChain()
-    }
-
-    private func scheduleCurrentSegment(from startAt: TimeInterval, generation: Int) {
-        guard let file = currentFile else { return }
-        let startFrame = AVAudioFramePosition(max(0, startAt) * fileSampleRate)
-        let totalFrames = file.length
-        guard startFrame < totalFrames else { return }
-        let count = AVAudioFrameCount(min(Int64(UInt32.max), totalFrames - startFrame))
-        let remainingSeconds = Double(totalFrames - startFrame) / fileSampleRate
-        if remainingSeconds < 0.2 { return }
-
-        musicPlayer.scheduleSegment(
-            file,
-            startingFrame: startFrame,
-            frameCount: count,
-            at: nil
-        ) { [weak self] in
+    private func scheduleSegment(from offset: TimeInterval, gen: UInt64) {
+        guard let file = audioFile else { return }
+        let sr = file.processingFormat.sampleRate
+        let clampedStart = max(0, min(duration, offset))
+        let startFrame = AVAudioFramePosition(clampedStart * sr)
+        let maxFrames = AVAudioFrameCount(max(0, file.length - startFrame))
+        guard maxFrames > 0 else { return }
+        musicPlayer.scheduleSegment(file, startingFrame: startFrame, frameCount: maxFrames, at: nil) { [weak self] in
             DispatchQueue.main.async {
                 guard let self = self else { return }
-                guard generation == self.playGeneration, self.playing else { return }
+                self.generationLock.lock()
+                let currentGen = self.loadGeneration
+                self.generationLock.unlock()
+                guard gen == currentGen else { return }
                 self.playing = false
-                self.anchorPosition = Double(totalFrames) / self.fileSampleRate
                 self.onTrackFinished?()
             }
         }
@@ -385,114 +336,230 @@ final class KaraokeAudioEngine: NSObject {
     func pause() {
         guard playing else { return }
         anchorPosition = currentPosition
-        playing = false
         musicPlayer.pause()
+        playing = false
     }
 
     func resume() {
-        guard !playing, currentFile != nil else { return }
-        let durationSec = Double(currentFile?.length ?? 0) / fileSampleRate
-        if anchorPosition >= durationSec - 0.3 {
-            seek(to: 0)
-            return
+        guard audioFile != nil, !playing else { return }
+        do {
+            try configureSession(preferBluetoothMic: currentPreferBluetoothMic)
+            ensureMicChain()
+            try startEngineIfNeeded()
+            scheduleSegment(from: anchorPosition, gen: currentGeneration)
+            musicPlayer.play()
+            anchorHostTime = ProcessInfo.processInfo.systemUptime
+            playing = true
+        } catch {
+            playing = false
+            onPlaybackError?(error.localizedDescription)
         }
-        startEngineIfNeeded()
-        musicPlayer.play()
-        anchorHostTime = ProcessInfo.processInfo.systemUptime
-        playing = true
+    }
+
+    private var currentGeneration: UInt64 {
+        generationLock.lock()
+        defer { generationLock.unlock() }
+        return loadGeneration
     }
 
     func seek(to seconds: TimeInterval) {
-        guard let file = currentFile else { return }
-        playGeneration += 1
-        let gen = playGeneration
-        let durationSec = Double(file.length) / fileSampleRate
-        let clamped = max(0, min(durationSec, seconds))
+        let clamped = max(0, min(duration, seconds))
         let wasPlaying = playing
+        let gen: UInt64 = {
+            generationLock.lock()
+            loadGeneration &+= 1
+            let g = loadGeneration
+            generationLock.unlock()
+            return g
+        }()
         musicPlayer.stop()
         anchorPosition = clamped
-        anchorHostTime = ProcessInfo.processInfo.systemUptime
-        playing = wasPlaying
-        scheduleCurrentSegment(from: clamped, generation: gen)
         if wasPlaying {
-            startEngineIfNeeded()
-            musicPlayer.play()
+            do {
+                try configureSession(preferBluetoothMic: currentPreferBluetoothMic)
+                try startEngineIfNeeded()
+                scheduleSegment(from: clamped, gen: gen)
+                musicPlayer.play()
+                anchorHostTime = ProcessInfo.processInfo.systemUptime
+                playing = true
+            } catch {
+                playing = false
+                onPlaybackError?(error.localizedDescription)
+            }
         }
     }
 
     func stopPlayback() {
-        playGeneration += 1
+        generationLock.lock()
+        loadGeneration &+= 1
+        generationLock.unlock()
         musicPlayer.stop()
         playing = false
+        audioFile = nil
         anchorPosition = 0
-        currentFile = nil
     }
 
-    // MARK: - Route & interruptions
-
-    func updateRouteInfo() {
-        let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
-        isBluetoothOutput = outputs.contains { $0.portType == .bluetoothA2DP || $0.portType == .bluetoothLE }
-        if let first = outputs.first {
-            switch first.portType {
-            case .bluetoothA2DP, .bluetoothLE: routeName = "蓝牙音箱 · \(first.portName)"
-            case .headphones: routeName = first.portName
-            case .builtInSpeaker: routeName = "iPhone 扬声器"
-            case .builtInReceiver: routeName = "手机听筒"
-            default: routeName = first.portName
+    var currentPosition: TimeInterval {
+        guard playing, audioFile != nil else { return anchorPosition }
+        if let nodeTime = musicPlayer.lastRenderTime,
+           let playerTime = musicPlayer.playerTime(forNodeTime: nodeTime),
+           playerTime.sampleRate > 0 {
+            let frames = Double(playerTime.sampleTime)
+            if frames >= 0 {
+                let pos = anchorPosition + frames / playerTime.sampleRate
+                return duration > 0 ? min(duration, pos) : max(0, pos)
             }
+        }
+        // Fallback to wall clock only if render timestamps not yet available
+        let elapsed = ProcessInfo.processInfo.systemUptime - anchorHostTime
+        let pos = anchorPosition + max(0, elapsed)
+        return duration > 0 ? min(duration, pos) : pos
+    }
+
+    // MARK: - Parameters
+
+    func setMicEQ(bands: [Double]) {
+        currentMicBands = bands
+        applyEQ(micEQ, bands: bands)
+    }
+
+    func setMusicEQ(bands: [Double]) {
+        currentMusicBands = bands
+        applyEQ(musicEQ, bands: bands)
+    }
+
+    private func applyEQ(_ eq: AVAudioUnitEQ, bands: [Double]) {
+        let count = min(eq.bands.count, bands.count)
+        for i in 0..<count {
+            eq.bands[i].gain = Float(max(-24.0, min(24.0, bands[i])))
         }
     }
 
-    func forceSpeaker(_ speaker: Bool) {
-        do {
-            try AVAudioSession.sharedInstance().overrideOutputAudioPort(speaker ? .speaker : .none)
-        } catch { }
-        updateRouteInfo()
+    func setMicVolume(_ value: Float) {
+        micGainMixer.outputVolume = max(0, min(2.5, value))
     }
 
+    func setMusicVolume(_ value: Float) {
+        musicGainMixer.outputVolume = max(0, min(1.5, value))
+    }
+
+    func setPitch(semitones: Double) {
+        let clamped = max(-12.0, min(12.0, semitones))
+        currentPitchCents = Float(clamped * 100.0)
+        musicTimePitch.pitch = currentPitchCents
+        musicTimePitch.bypass = abs(currentPitchCents) < 0.5
+    }
+
+    func setReverb(presetRawValue: Int, wetMix: Double) {
+        currentReverbRaw = presetRawValue
+        applyReverbPreset()
+        micReverb.wetDryMix = Float(max(0, min(100, wetMix)))
+    }
+
+    private func applyReverbPreset() {
+        let presets: [AVAudioUnitReverbPreset] = [
+            .largeHall, .largeHall2, .mediumHall, .smallRoom,
+            .mediumChamber, .cathedral, .plate, .largeChamber
+        ]
+        if lastAppliedReverbPresetRaw != currentReverbRaw {
+            lastAppliedReverbPresetRaw = currentReverbRaw
+            micReverb.loadFactoryPreset(presets[max(0, min(presets.count - 1, currentReverbRaw))])
+        }
+    }
+
+    func setDelay(enabled: Bool, delayTime: Double, feedback: Double, mix: Double) {
+        micDelay.bypass = !enabled
+        micDelay.delayTime = max(0.01, min(2.0, delayTime))
+        micDelay.feedback = Float(max(0, min(95, feedback)))
+        micDelay.wetDryMix = Float(max(0, min(100, mix)))
+    }
+
+    func forceSpeaker(_ on: Bool) {
+        let session = AVAudioSession.sharedInstance()
+        try? session.overrideOutputAudioPort(on ? .speaker : .none)
+    }
+
+    // MARK: - Route info
+
+    var routeName: String {
+        let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
+        guard let first = outputs.first else { return "扬声器" }
+        switch first.portType {
+        case .bluetoothA2DP, .bluetoothLE:
+            return "蓝牙音箱 · \(first.portName)"
+        case .bluetoothHFP:
+            return "蓝牙耳机/免提 · \(first.portName)"
+        case .headphones, .usbAudio:
+            return first.portName
+        case .builtInSpeaker:
+            return "本机扬声器"
+        case .builtInReceiver:
+            return "听筒（请切换输出设备）"
+        default:
+            return first.portName
+        }
+    }
+
+    var isBluetoothOutput: Bool {
+        AVAudioSession.sharedInstance().currentRoute.outputs.contains {
+            $0.portType == .bluetoothA2DP || $0.portType == .bluetoothHFP || $0.portType == .bluetoothLE
+        }
+    }
+
+    // MARK: - Notifications
+
     @objc private func handleRouteChange(_ note: Notification) {
+        let typeValue = (note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt)
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
-            self.updateRouteInfo()
             self.onRouteChanged?()
-            // Keep mic format aligned with current hardware after route switch.
-            if self.micChainConnected, self.engine.isRunning {
-                if AVAudioSession.sharedInstance().recordPermission != .granted { return }
-                let inFmt = self.engine.inputNode.outputFormat(forBus: 0)
-                if inFmt.sampleRate > 0, abs(inFmt.sampleRate - self.micEQ.inputFormat(forBus: 0).sampleRate) > 1 {
-                    self.ensureMicChain()
+            try? self.configureSession(preferBluetoothMic: self.currentPreferBluetoothMic)
+            if self.playing, !self.engine.isRunning {
+                // Route switch stopped engine: restart cleanly
+                do {
+                    try self.startEngineIfNeeded()
+                    self.musicPlayer.play()
+                } catch {
+                    self.playing = false
+                    self.onPlaybackError?("切换音频设备后播放中断：\(error.localizedDescription)")
                 }
             }
+            _ = typeValue
         }
     }
 
     @objc private func handleInterruption(_ note: Notification) {
-        guard let info = note.userInfo, let raw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
-              let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
-            switch type {
-            case .began:
-                if self.playing {
-                    self.pause()
-                }
-            case .ended:
-                self.startEngineIfNeeded()
-                if self.musicPlayer.isPlaying || self.currentFile != nil {
-                    self.resume()
-                }
-            @unknown default:
-                break
+        guard let typeValue = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: typeValue) else { return }
+        if type == .began {
+            anchorPosition = currentPosition
+            musicPlayer.pause()
+            playing = false
+            DispatchQueue.main.async { [weak self] in
+                self?.onPlaybackInterrupted?()
+            }
+        } else if type == .ended {
+            let options = (note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt) ?? 0
+            if AVAudioSession.InterruptionOptions(rawValue: options).contains(.shouldResume) {
+                DispatchQueue.main.async { [weak self] in self?.resume() }
             }
         }
     }
 
-    @objc private func handleMediaReset(_ note: Notification) {
+    @objc private func handleConfigurationChange(_ note: Notification) {
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
-            self.micChainConnected = false
-            self.ensureMicChain()
+            self.onRouteChanged?()
+            if self.playing, !self.engine.isRunning {
+                do {
+                    try self.configureSession(preferBluetoothMic: self.currentPreferBluetoothMic)
+                    try self.startEngineIfNeeded()
+                    self.musicPlayer.play()
+                } catch {
+                    self.playing = false
+                    self.onPlaybackError?(error.localizedDescription)
+                }
+            }
         }
     }
 }

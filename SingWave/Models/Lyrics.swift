@@ -1,5 +1,11 @@
 import Foundation
 
+enum LyricHighlightState: Equatable {
+    case sung
+    case active(Double)
+    case upcoming
+}
+
 struct LyricWord: Identifiable, Equatable {
     let id: UUID
     let text: String
@@ -21,6 +27,13 @@ struct LyricWord: Identifiable, Equatable {
             if t >= self.end { return 1 }
             return (t - self.start) / max(0.05, self.duration)
         }
+    }
+
+    func state(at time: TimeInterval) -> LyricHighlightState {
+        let p = progress(time)
+        if p >= 1 { return .sung }
+        if p > 0 { return .active(p) }
+        return .upcoming
     }
 }
 

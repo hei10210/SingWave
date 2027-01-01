@@ -68,40 +68,48 @@ struct KaraokeLineView: View {
     let isActive: Bool
     let onTap: () -> Void
 
-    private let sungColor = Color.white
-    private let upcomingColor = Color.white.opacity(0.42)
-    private let activeTint = Color(red: 0.45, green: 0.95, blue: 1.0)
+    // 已唱部分统一亮青色（包含当前行已唱的字和所有唱过的历史行）
+    private let sungColor = Color(red: 0.42, green: 0.95, blue: 1.0)
+    private let upcomingColor = Color.white.opacity(0.38)
+    private let currentWordTint = Color.white
 
     var body: some View {
         FlowLayout(spacing: 0, rowSpacing: 6) {
             ForEach(line.words) { word in
-                let p = progress(for: word)
+                let state = word.state(at: currentTime)
                 Text(word.text)
                     .font(.system(size: isActive ? 26 : 23, weight: isActive ? .heavy : .bold, design: .rounded))
-                    .foregroundStyle(color(forProgress: p, isLastActive: isActive && p > 0 && p < 1))
-                    .shadow(color: isActive && p > 0 ? Theme.cyan.opacity(0.45) : .clear, radius: 10)
+                    .foregroundStyle(color(for: state))
+                    .shadow(color: shadowColor(for: state), radius: isActive ? 10 : 4)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .opacity(isActive ? 1.0 : 0.55)
-        .scaleEffect(isActive ? 1.03 : 0.96, anchor: .leading)
+        .opacity(lineIsUnstarted ? 0.72 : 1.0)
+        .scaleEffect(isActive ? 1.03 : 0.97, anchor: .leading)
         .animation(.easeOut(duration: 0.25), value: isActive)
         .contentShape(Rectangle())
         .onTapGesture(perform: onTap)
     }
 
-    private func progress(for word: LyricWord) -> Double {
-        if currentTime < word.start { return 0 }
-        if currentTime >= word.end { return 1 }
-        return (currentTime - word.start) / max(0.05, word.duration)
+    private var lineIsUnstarted: Bool {
+        guard let first = line.words.first else { return currentTime < line.start }
+        return currentTime < first.start
     }
 
-    private func color(forProgress p: Double, isLastActive: Bool) -> Color {
-        if p >= 1 { return sungColor }
-        if p > 0 {
-            return isLastActive ? activeTint : sungColor.opacity(0.85)
+    private func color(for state: LyricHighlightState) -> Color {
+        switch state {
+        case .sung: return sungColor
+        case .active: return currentWordTint
+        case .upcoming: return isActive ? upcomingColor : Color.white.opacity(0.30)
         }
-        return upcomingColor
+    }
+
+    private func shadowColor(for state: LyricHighlightState) -> Color {
+        switch state {
+        case .sung: return Theme.cyan.opacity(isActive ? 0.35 : 0.12)
+        case .active: return Theme.cyan.opacity(0.75)
+        case .upcoming: return .clear
+        }
     }
 }
 

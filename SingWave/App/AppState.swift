@@ -37,6 +37,9 @@ final class AppState: ObservableObject {
     private var searchTask: Task<Void, Never>?
     private var backendCheckTask: Task<Void, Never>?
     private var periodicTimer: Timer?
+    private var isBackendSessionLoggedIn = false
+    private var isLoadingCollections = false
+    private let directNickKey = "singwave_direct_nick"
 
     var backendURL: URL? {
         guard backendEnabled else { return nil }
@@ -115,7 +118,9 @@ final class AppState: ObservableObject {
         await network.setDirectCredential(directCredential)
         guard let url = backendURL else {
             backendConnected = false
+            isBackendSessionLoggedIn = false
             applyDirectProfileIfPresent()
+            if isLoggedIn { await loadUserCollections() }
             return
         }
         checkingBackend = true
@@ -130,7 +135,8 @@ final class AppState: ObservableObject {
                 ? LoginStatus(loggedIn: false, nickname: "", avatar: "", uin: "")
                 : await network.fetchLoginStatus(backend: url, cookie: cookie)
             backendSessionLoggedIn = status.loggedIn
-            if status.loggedIn {
+            isBackendSessionLoggedIn = backendSessionLoggedIn
+            if backendSessionLoggedIn {
                 isLoggedIn = true
                 nickname = status.nickname
                 avatarURL = status.avatar
@@ -146,11 +152,13 @@ final class AppState: ObservableObject {
             if !lists.recommended.isEmpty { recommendedPlaylists = lists.recommended }
             if !keywords.isEmpty { hotSearches = keywords }
 
-            if backendSessionLoggedIn {
+            if isLoggedIn {
                 await loadUserCollections()
             }
         } else {
+            isBackendSessionLoggedIn = false
             applyDirectProfileIfPresent()
+            if isLoggedIn { await loadUserCollections() }
         }
     }
 
@@ -158,23 +166,60 @@ final class AppState: ObservableObject {
         if let cred = directCredential {
             isLoggedIn = true
             uin = cred.uin
-            nickname = "QQ \(cred.uin)"
+            let savedNick = UserDefaults.standard.string(forKey: directNickKey) ?? ""
+            nickname = savedNick.isEmpty ? "QQ \(cred.uin)" : savedNick
             avatarURL = cred.avatarURL?.absoluteString ?? ""
-        } else {
+        } else if !isBackendSessionLoggedIn {
             isLoggedIn = false
         }
     }
 
     func loadUserCollections() async {
-        guard let url = backendURL, isLoggedIn, !sessionCookie.isEmpty else { return }
-        let cookie = sessionCookie
-        async let playlistsTask = network.fetchUserPlaylists(backend: url, cookie: cookie, uin: uin)
-        async let likedTask = network.fetchLikedSongs(backend: url, cookie: cookie)
-        async let dailyTask = network.fetchDailySongs(backend: url, cookie: cookie)
-        let (playlists, liked, daily) = await (playlistsTask, likedTask, dailyTask)
-        myPlaylists = playlists
-        likedSongs = liked
-        dailySongs = daily
+        guard !isLoadingCollections else { return }
+        guard directCredential != nil || (backendURL != nil && !sessionCookie.isEmpty) else { return }
+        isLoadingCollections = true
+        defer { isLoadingCollections = false }
+
+        async let directPlaylistsTask: [SongPlaylist] = {
+            guard let cred = directCredential else { return [] }
+            return await network.fetchDirectUserPlaylists(credential: cred)
+        }()
+        async let directLikedTask: [Song] = {
+            guard let cred = directCredential else { return [] }
+            return await network.fetchDirectLikedSongs(credential: cred)
+        }()
+        async let backendPlaylistsTask: [SongPlaylist] = {
+            guard isBackendSessionLoggedIn, let url = backendURL, !sessionCookie.isEmpty else { return [] }
+            return await network.fetchUserPlaylists(backend: url, cookie: sessionCookie, uin: uin)
+        }()
+        async let backendLikedTask: [Song] = {
+            guard isBackendSessionLoggedIn, let url = backendURL, !sessionCookie.isEmpty else { return [] }
+            return await network.fetchLikedSongs(backend: url, cookie: sessionCookie)
+        }()
+        async let dailyTask: [Song] = {
+            guard isBackendSessionLoggedIn, let url = backendURL, !sessionCookie.isEmpty else { return [] }
+            return await network.fetchDailySongs(backend: url, cookie: sessionCookie)
+        }()
+
+        let (directPlaylists, directLiked, backendPlaylists, backendLiked, daily) = await (
+            directPlaylistsTask, directLikedTask, backendPlaylistsTask, backendLikedTask, dailyTask
+        )
+
+        var mergedPlaylists: [SongPlaylist] = []
+        var seen = Set<String>()
+        for p in directPlaylists + backendPlaylists where !seen.contains(p.pid) {
+            seen.insert(p.pid)
+            mergedPlaylists.append(p)
+        }
+        if !mergedPlaylists.isEmpty { myPlaylists = mergedPlaylists }
+        if !directLiked.isEmpty {
+            likedSongs = directLiked
+        } else if !backendLiked.isEmpty {
+            likedSongs = backendLiked
+        }
+        if !daily.isEmpty { dailySongs = daily }
+        // Persist encryptUin learned from liked playlist if credential lacked it — handled on next fetch via dirinfo.
+        _ = isLoggedIn
     }
 
     func applyConfirmedLogin(cookie: String) async {
@@ -189,6 +234,11 @@ final class AppState: ObservableObject {
         directCredential = credential
         await network.setDirectCredential(credential)
         applyDirectProfileIfPresent()
+        let profile = await network.fetchDirectProfile(credential: credential)
+        if !profile.nickname.isEmpty {
+            UserDefaults.standard.set(profile.nickname, forKey: directNickKey)
+        }
+        applyDirectProfileIfPresent()
         await refreshBackendStatus()
     }
 
@@ -197,6 +247,8 @@ final class AppState: ObservableObject {
             await network.logout(backend: url, cookie: sessionCookie)
         }
         KeychainStore.delete(key: "qq_direct_credential")
+        UserDefaults.standard.removeObject(forKey: directNickKey)
+        isBackendSessionLoggedIn = false
         directCredential = nil
         await network.setDirectCredential(nil)
         sessionCookie = ""

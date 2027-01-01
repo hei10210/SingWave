@@ -155,13 +155,16 @@ struct SongPlaylist: Identifiable, Hashable {
     static func from(_ raw: [String: Any]) -> SongPlaylist? {
         let dirinfo = jDict(raw["dirinfo"])
         let pid = jStr(raw["dissid"]).isEmpty
-            ? (jStr(raw["disstid"]).isEmpty ? (jStr(raw["id"]).isEmpty ? jStr(raw["topId"]) : jStr(raw["id"])) : jStr(raw["disstid"]))
+            ? (jStr(raw["disstid"]).isEmpty ? (jStr(raw["id"]).isEmpty ? (jStr(raw["tid"]).isEmpty ? jStr(raw["topId"]) : jStr(raw["tid"])) : jStr(raw["id"])) : jStr(raw["disstid"]))
             : jStr(raw["dissid"])
-        guard !pid.isEmpty else { return nil }
+        guard !pid.isEmpty, pid != "0" else { return nil }
         let titleRaw = jStr(raw["dissname"]).isEmpty ? (jStr(raw["title"]).isEmpty ? (jStr(raw["name"]).isEmpty ? jStr(raw["dissname"]) : jStr(raw["name"])) : jStr(raw["title"])) : jStr(raw["dissname"])
         let title = titleRaw.isEmpty ? jStr(raw["topTitle"]) : titleRaw
         guard !title.isEmpty else { return nil }
-        let cover = jStr(raw["imgurl"]).isEmpty ? jStr(raw["cover"]) : jStr(raw["imgurl"])
+        let directCover = jStr(raw["imgurl"]).isEmpty ? jStr(raw["cover"]) : jStr(raw["imgurl"])
+        let cover = directCover.isEmpty
+            ? (jStr(raw["picUrl"]).isEmpty ? (jStr(raw["picurl"]).isEmpty ? (jStr(raw["bigpicUrl"]).isEmpty ? (jStr(raw["logo"]).isEmpty ? jStr(raw["albumPicUrl"]) : jStr(raw["logo"])) : jStr(raw["bigpicUrl"])) : jStr(raw["picurl"])) : jStr(raw["picUrl"]))
+            : directCover
         let creator = jDict(raw["creator"])
         let subtitle = jStr(raw["typename"]).isEmpty
             ? (jStr(creator["name"]).isEmpty ? (jStr(dirinfo["name"]).isEmpty ? "" : jStr(dirinfo["name"])) : jStr(creator["name"]))

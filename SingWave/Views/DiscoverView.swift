@@ -39,9 +39,15 @@ struct DiscoverView: View {
             }
             .scrollDismissesKeyboard(.immediately)
             .navigationBarHidden(true)
+            .refreshable {
+                await app.loadUserCollections()
+            }
             .task {
                 if app.hotSearches.isEmpty {
                     await app.bootstrap()
+                }
+                if app.isLoggedIn {
+                    await app.loadUserCollections()
                 }
             }
         }
@@ -596,13 +602,32 @@ struct UserPlaylistsView: View {
                         }
                         .buttonStyle(.plain)
                     }
+                    if app.myPlaylists.isEmpty {
+                        VStack(spacing: 12) {
+                            Text("尚未同步到歌单").font(.system(size: 14)).foregroundStyle(.white.opacity(0.55))
+                            Button {
+                                Task { await app.loadUserCollections() }
+                            } label: {
+                                Label("立即同步", systemImage: "arrow.triangle.2.circlepath")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(Theme.cyan)
+                                    .padding(.horizontal, 18)
+                                    .padding(.vertical, 9)
+                                    .background(Theme.cyan.opacity(0.14), in: Capsule())
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 36)
+                    }
                 }
                 .glassCard(cornerRadius: 22)
                 .padding(16)
             }
+            .refreshable { await app.loadUserCollections() }
         }
         .navigationTitle("我的歌单")
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(.hidden, for: .navigationBar)
+        .task { await app.loadUserCollections() }
     }
 }
