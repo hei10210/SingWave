@@ -50,85 +50,107 @@ struct MixerView: View {
 
     private var eqCard: some View {
         VStack(spacing: 16) {
-            HStack {
-                Picker("EQ", selection: $eqTarget) {
-                    Text("人声均衡").tag(0)
-                    Text("伴奏均衡").tag(1)
-                }
-                .pickerStyle(.segmented)
-                .frame(maxWidth: 240)
-
-                Spacer()
-
-                Button("重置") {
-                    if eqTarget == 0 { player.resetMicEQ() } else { player.applyMusicPreset(musicEQPresets[0]) }
-                }
-                .font(.system(size: 12.5, weight: .semibold))
-                .foregroundStyle(Theme.cyan)
-            }
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    let presets = eqTarget == 0 ? micEQPresets : musicEQPresets
-                    ForEach(presets) { preset in
-                        let selected = eqTarget == 0 ? player.micPresetID == preset.id : player.musicPresetID == preset.id
-                        Button {
-                            if eqTarget == 0 { player.applyMicPreset(preset) } else { player.applyMusicPreset(preset) }
-                        } label: {
-                            Text(preset.name)
-                                .font(.system(size: 12.5, weight: .semibold))
-                                .foregroundStyle(selected ? .white : .white.opacity(0.65))
-                                .padding(.horizontal, 13)
-                                .padding(.vertical, 8)
-                                .background(selected ? Theme.accentGradient.opacity(0.85) : Color.white.opacity(0.07), in: Capsule())
-                                .overlay(Capsule().stroke(selected ? Color.white.opacity(0.3) : Color.white.opacity(0.08), lineWidth: 1))
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
-
-            VStack(spacing: 10) {
-                HStack(spacing: 8) {
-                    ForEach(0..<10, id: \.self) { i in
-                        VStack(spacing: 6) {
-                            VerticalSlider(
-                                value: Binding(
-                                    get: { eqTarget == 0 ? player.micBands[i] : player.musicBands[i] },
-                                    set: { newVal in
-                                        if eqTarget == 0 {
-                                            player.micBands[i] = newVal
-                                        } else {
-                                            player.musicBands[i] = newVal
-                                        }
-                                    }
-                                ),
-                                accent: eqTarget == 0 ? Theme.cyan : Theme.pink
-                            )
-                            .frame(height: 148)
-
-                            Text(bandLabels[i])
-                                .font(.system(size: 10, weight: .medium, design: .rounded))
-                                .foregroundStyle(.white.opacity(0.55))
-                        }
-                        .frame(maxWidth: .infinity)
-                    }
-                }
-
-                // dB values row
-                HStack(spacing: 8) {
-                    ForEach(0..<10, id: \.self) { i in
-                        let v = eqTarget == 0 ? player.micBands[i] : player.musicBands[i]
-                        Text(String(format: "%+.1f", v))
-                            .font(.system(size: 9, design: .monospaced))
-                            .foregroundStyle(abs(v) < 0.1 ? Color.white.opacity(0.3) : Theme.cyan.opacity(0.85))
-                            .frame(maxWidth: .infinity)
-                    }
-                }
-            }
+            eqToolbar
+            eqPresetStrip
+            eqBandsGrid
         }
         .padding(16)
         .glassCard(cornerRadius: 24)
+    }
+
+    private var eqToolbar: some View {
+        HStack {
+            Picker("EQ", selection: $eqTarget) {
+                Text("人声均衡").tag(0)
+                Text("伴奏均衡").tag(1)
+            }
+            .pickerStyle(.segmented)
+            .frame(maxWidth: 240)
+
+            Spacer()
+
+            Button("重置") {
+                if eqTarget == 0 { player.resetMicEQ() } else { player.applyMusicPreset(musicEQPresets[0]) }
+            }
+            .font(.system(size: 12.5, weight: .semibold))
+            .foregroundStyle(Theme.cyan)
+        }
+    }
+
+    private var eqPresetStrip: some View {
+        let presets = eqTarget == 0 ? micEQPresets : musicEQPresets
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(presets) { preset in
+                    eqPresetButton(preset)
+                }
+            }
+        }
+    }
+
+    private func eqPresetButton(_ preset: EQPreset) -> some View {
+        let selected = eqTarget == 0 ? player.micPresetID == preset.id : player.musicPresetID == preset.id
+        let fillColor: Color = selected ? Theme.accent : Color.white.opacity(0.07)
+        let textColor: Color = selected ? Color.white : Color.white.opacity(0.65)
+        return Button {
+            if eqTarget == 0 { player.applyMicPreset(preset) } else { player.applyMusicPreset(preset) }
+        } label: {
+            Text(preset.name)
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(textColor)
+                .padding(.horizontal, 13)
+                .padding(.vertical, 8)
+                .background(fillColor, in: Capsule())
+                .overlay(Capsule().stroke(Color.white.opacity(selected ? 0.3 : 0.08), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var eqBandsGrid: some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 8) {
+                ForEach(0..<10, id: \.self) { i in
+                    eqBandColumn(i)
+                }
+            }
+            HStack(spacing: 8) {
+                ForEach(0..<10, id: \.self) { i in
+                    eqDbLabel(i)
+                }
+            }
+        }
+    }
+
+    private func eqBandColumn(_ i: Int) -> some View {
+        VStack(spacing: 6) {
+            VerticalSlider(
+                value: Binding(
+                    get: { self.eqTarget == 0 ? self.player.micBands[i] : self.player.musicBands[i] },
+                    set: { newVal in
+                        if self.eqTarget == 0 {
+                            self.player.micBands[i] = newVal
+                        } else {
+                            self.player.musicBands[i] = newVal
+                        }
+                    }
+                ),
+                accent: eqTarget == 0 ? Theme.cyan : Theme.pink
+            )
+            .frame(height: 148)
+
+            Text(bandLabels[i])
+                .font(.system(size: 10, weight: .medium, design: .rounded))
+                .foregroundStyle(.white.opacity(0.55))
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private func eqDbLabel(_ i: Int) -> some View {
+        let v: Double = eqTarget == 0 ? Double(player.micBands[i]) : Double(player.musicBands[i])
+        return Text(String(format: "%+.1f", v))
+            .font(.system(size: 9, design: .monospaced))
+            .foregroundStyle(abs(v) < 0.1 ? Color.white.opacity(0.3) : Theme.cyan.opacity(0.85))
+            .frame(maxWidth: .infinity)
     }
 
     private var reverbCard: some View {

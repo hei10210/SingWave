@@ -313,7 +313,8 @@ struct DiscoverView: View {
         VStack(alignment: .leading, spacing: 12) {
             sectionTitle("精选歌单", subtitle: "点开即唱")
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
-                ForEach(quickCharts, id: \.title) { item in
+                ForEach(0..<quickCharts.count, id: \.self) { qi in
+                    let item = quickCharts[qi]
                     NavigationLink {
                         PlaylistDetailView(source: .keyword(item.query, item.title))
                     } label: {

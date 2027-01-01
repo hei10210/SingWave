@@ -74,7 +74,7 @@ struct KaraokeLineView: View {
 
     var body: some View {
         FlowLayout(spacing: 0, rowSpacing: 6) {
-            ForEach(Array(line.words.enumerated()), id: \.element.id) { idx, word in
+            ForEach(line.words) { word in
                 let p = progress(for: word)
                 Text(word.text)
                     .font(.system(size: isActive ? 26 : 23, weight: isActive ? .heavy : .bold, design: .rounded))

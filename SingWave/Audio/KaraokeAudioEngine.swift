@@ -27,13 +27,20 @@ let musicEQPresets: [EQPreset] = [
     EQPreset(id: 4, name: "重低音", bands: [5, 4, 3, 1, 0, -1, -1, 0, 1, 1], reverbPreset: nil, reverbMix: nil)
 ]
 
-let reverbPresetItems: [(id: Int, name: String, preset: AVAudioUnitReverbPreset, defaultMix: Float)] = [
-    (0, "关闭", .smallRoom, 0),
-    (1, "小房间", .smallRoom, 20),
-    (2, "录音棚", .mediumRoom, 26),
-    (3, "KTV 包厢", .largeRoom, 32),
-    (4, "音乐厅", .largeHall, 38),
-    (5, "教堂混响", .cathedral, 45)
+struct ReverbPresetOption: Identifiable {
+    let id: Int
+    let name: String
+    let preset: AVAudioUnitReverbPreset
+    let defaultMix: Float
+}
+
+let reverbPresetItems: [ReverbPresetOption] = [
+    ReverbPresetOption(id: 0, name: "关闭", preset: .smallRoom, defaultMix: 0),
+    ReverbPresetOption(id: 1, name: "小房间", preset: .smallRoom, defaultMix: 20),
+    ReverbPresetOption(id: 2, name: "录音棚", preset: .mediumRoom, defaultMix: 26),
+    ReverbPresetOption(id: 3, name: "KTV 包厢", preset: .largeRoom, defaultMix: 32),
+    ReverbPresetOption(id: 4, name: "音乐厅", preset: .largeHall, defaultMix: 38),
+    ReverbPresetOption(id: 5, name: "教堂混响", preset: .cathedral, defaultMix: 45)
 ]
 
 final class KaraokeAudioEngine: NSObject {
