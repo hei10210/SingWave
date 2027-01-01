@@ -74,9 +74,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view v1.0.0 --repo "${{ github.repository }}" >/dev/null 2>&1 || \
-            printf '%s\n' '原生 SwiftUI K 歌 IPA（未签名，用 SideStore / LiveContainer / iloader 自签后安装）。' '' '- 麦克风 10 段均衡器、混响、回声、人声/伴奏独立音量，实时混合伴奏输出到蓝牙音箱（A2DP 高音质）' '- 参考 Folia 实现的 QQ 音乐数据链路：匿名 musicu 搜索 + QRC 逐字歌词解密 + 直连匿名播放链接，另支持 qq-music-api 后端扫码登录与 VIP 音质' '- 伴奏升降调（-6~+6 半音）、清唱模式、歌词逐字高亮与点击跳转' > release_notes.md
-          gh release create v1.0.0 --repo "${{ github.repository }}" \
-              --title "声浪K歌 v1.0.0 (SingWave)" \
-              --notes-file release_notes.md
+          printf '%s\n' '原生 SwiftUI K 歌 IPA（未签名，用 SideStore / LiveContainer / iloader 自签后安装）。' '' '- 麦克风 10 段均衡器、混响、回声、人声/伴奏独立音量，实时混合伴奏输出到蓝牙音箱（A2DP 高音质）' '- 手机 QQ 扫码内置直连登录（无需电脑后端），VIP 凭证直连取流；另保留 QQ 音乐 / 微信后端扫码与后端歌单同步' '- 参考 Folia 实现的 QQ 音乐数据链路：匿名 musicu 搜索 + QRC 逐字歌词解密 + 直连播放链接' '- 伴奏升降调（-6~+6 半音）、清唱模式、歌词逐字高亮与点击跳转' > release_notes.md
+          if ! gh release view v1.0.0 --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release create v1.0.0 --repo "${{ github.repository }}" \
+                --title "声浪K歌 v1.0.1 (SingWave)" \
+                --notes-file release_notes.md
+          fi
+          gh release edit v1.0.0 --repo "${{ github.repository }}" --title "声浪K歌 v1.0.1 (SingWave)" --notes-file release_notes.md
           gh release upload v1.0.0 build/SingWaveKaraoke-unsigned.ipa --repo "${{ github.repository }}" --clobber
