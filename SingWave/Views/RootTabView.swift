@@ -177,13 +177,13 @@ struct MiniPlayerBar: View {
                 }
                 .buttonStyle(.plain)
 
-                Button(action: onOpenStage) label: {
+                Button(action: onOpenStage, label: {
                     Image(systemName: "mic.fill")
                         .font(.system(size: 13))
                         .foregroundStyle(Theme.cyan)
                         .frame(width: 32, height: 32)
                         .background(Theme.cyan.opacity(0.12), in: Circle())
-                }
+                })
                 .buttonStyle(.plain)
             }
             .padding(.horizontal, 12)

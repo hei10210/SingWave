@@ -386,7 +386,8 @@ actor QQNetworkClient {
         guard let url = backendURL(base: backend, path: "/recommend/playlists", queryItems: [URLQueryItem(name: "limit", value: "12")], cookie: cookie),
               let body = try? await jsonGet(url: url, cookie: cookie, timeout: 10) else { return [] }
         let data = jDict(body["data"])
-        let arr = jArray(data["list"].isEmpty ? data["playlists"] : data["list"])
+        let listArr = (data["list"] as? [Any]) ?? []
+        let arr = jArray(listArr.isEmpty ? data["playlists"] : data["list"])
         var items: [SongPlaylist] = []
         for item in arr {
             if let p = SongPlaylist.from(jDict(item)) { items.append(p) }

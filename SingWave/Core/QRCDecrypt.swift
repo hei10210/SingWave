@@ -134,7 +134,7 @@ enum QRCDecrypt {
     }
 
     private static func cryptBlock(_ block: [UInt8], _ key: [[UInt8]]) -> [UInt8] {
-        var (s0, s1) = initialPermutation(block)
+        var (s0, s1) = initialPermutation(ArraySlice(block))
         for idx in 0..<15 {
             let previousS1 = s1
             s1 = roundF(s1, key[idx]) ^ s0

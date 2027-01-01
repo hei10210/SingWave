@@ -467,8 +467,7 @@ struct QRLoginSheet: View {
             statusMessage = channel == "qqmusic" ? "请打开「QQ音乐」App 扫码" : (channel == "qq" ? "请打开「QQ」App 扫码" : "请打开「微信」扫码")
 
             let currentSession = session
-            pollTask = Task { [weak self] in
-                guard let self = self else { return }
+            pollTask = Task {
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: 2_000_000_000)
                     if Task.isCancelled { return }
@@ -485,8 +484,7 @@ struct QRLoginSheet: View {
                             self.phase = .confirmed
                             self.statusMessage = "登录成功，正在同步账号数据…"
                             self.pollTask?.cancel()
-                            Task { [weak self] in
-                                guard let self = self else { return }
+                            Task {
                                 await self.app.applyConfirmedLogin(cookie: cookie)
                                 try? await Task.sleep(nanoseconds: 600_000_000)
                                 self.dismiss()
