@@ -270,6 +270,13 @@ actor QQNetworkClient {
             }
         }
 
+        // Direct logged-in credential (phone-direct ptlogin QR): official web player comm + qm_keyst cookie, no backend needed.
+        if let cred = directCredential {
+            if let directResolved = try? await resolvePlayURLWithDirectCredential(for: song, quality: quality, credential: cred) {
+                return directResolved
+            }
+        }
+
         // Direct anonymous musicu batch fallback (vkey.GetVkeyServer/CgiGetVkey with two-part filenames).
         let specs: [(tag: String, ext: String, prefix: String)]
         switch quality {
@@ -334,6 +341,70 @@ actor QQNetworkClient {
             if let u = URL(string: upgraded) {
                 let tag = i < specs.count ? specs[i].tag : "128"
                 return ResolvedAudio(url: u, qualityTag: tag)
+            }
+        }
+        throw QQServiceError.noPlayableURL
+    }
+
+    private func resolvePlayURLWithDirectCredential(for song: Song, quality: String, credential: DirectQMCredential) async throws -> ResolvedAudio {
+        let specs: [(tag: String, ext: String, prefix: String)]
+        switch quality {
+        case "m4a": specs = [("m4a", "m4a", "C400"), ("128", "mp3", "M500")]
+        case "128": specs = [("128", "mp3", "M500"), ("m4a", "m4a", "C400")]
+        case "flac": specs = [("flac", "flac", "F000"), ("320", "mp3", "M800"), ("m4a", "m4a", "C400"), ("128", "mp3", "M500")]
+        default: specs = [("320", "mp3", "M800"), ("m4a", "m4a", "C400"), ("128", "mp3", "M500")]
+        }
+        let media = song.mediaMid.isEmpty ? song.mid : song.mediaMid
+        let filenames = specs.map { "\($0.prefix)\(song.mid)\(media).\($0.ext)" }
+        let gTk = PtloginQRService.hash33(credential.musickey, initial: 5381)
+        let comm: [String: Any] = [
+            "ct": 24, "cv": 4747474, "platform": "yqq.json",
+            "format": "json", "inCharset": "utf-8", "outCharset": "utf-8",
+            "notice": 0, "needNewCode": 1, "uin": credential.uin, "g_tk": gTk, "g_tk_new_20200303": gTk
+        ]
+        let body: [String: Any] = [
+            "comm": comm,
+            "req_0": [
+                "module": "vkey.GetVkeyServer",
+                "method": "CgiGetVkey",
+                "param": [
+                    "filename": filenames,
+                    "guid": "1429839143",
+                    "songmid": specs.map { _ in song.mid },
+                    "songtype": specs.map { _ in 0 },
+                    "uin": credential.uin, "loginflag": 1, "platform": "20"
+                ]
+            ]
+        ]
+        var req = URLRequest(url: musicuURL, timeoutInterval: 10)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36", forHTTPHeaderField: "User-Agent")
+        req.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+        req.setValue(credential.cookieHeader, forHTTPHeaderField: "Cookie")
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let (bytes, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              let obj = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any] else {
+            throw QQServiceError.noPlayableURL
+        }
+        let rData = jDict(jDict(obj["req_0"])["data"])
+        let infoList = jArray(rData["midurlinfo"])
+        let sipList = jArray(rData["sip"]).map { jStr($0) }.filter { !$0.isEmpty }
+        for (i, item) in infoList.enumerated() {
+            let purl = jStr(jDict(item)["purl"])
+            guard !purl.isEmpty else { continue }
+            let full: String
+            if purl.hasPrefix("http://") || purl.hasPrefix("https://") {
+                full = purl
+            } else {
+                let domain = (sipList.first ?? "https://ws.stream.qqmusic.qq.com/").trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                let path = purl.hasPrefix("/") ? String(purl.dropFirst()) : purl
+                full = "\(domain)/\(path)"
+            }
+            let upgraded = full.hasPrefix("http://") ? "https://" + String(full.dropFirst(7)) : full
+            if let u = URL(string: upgraded) {
+                return ResolvedAudio(url: u, qualityTag: i < specs.count ? specs[i].tag : "320")
             }
         }
         throw QQServiceError.noPlayableURL
@@ -472,19 +543,28 @@ actor QQNetworkClient {
         return jArray(body["data"]).map { jStr($0) }.filter { !$0.isEmpty }
     }
 
+    private var directCredential: DirectQMCredential?
+
+    func setDirectCredential(_ credential: DirectQMCredential?) {
+        self.directCredential = credential
+    }
+
     func startQRLogin(channel: String, backend: URL) async throws -> QRLoginSession {
         guard let keyURL = backendURL(base: backend, path: "/login/qr/key", queryItems: [URLQueryItem(name: "channel", value: channel)], cookie: nil) else {
             throw QQServiceError.invalidURL
         }
-        let keyBody = try await jsonGet(url: keyURL)
+        let keyBody = try await jsonGet(url: keyURL, timeout: 8)
         let keyData = jDict(keyBody["data"])
         let unikey = jStr(keyData["unikey"]).isEmpty ? jStr(keyData["key"]) : jStr(keyData["unikey"])
-        guard !unikey.isEmpty else { throw QQServiceError.badResponse("获取二维码 key 失败，请确认后端已连接") }
+        guard !unikey.isEmpty else { throw QQServiceError.badResponse("获取二维码 key 失败，请确认电脑后端已连接") }
 
-        guard let createURL = backendURL(base: backend, path: "/login/qr/create", queryItems: [URLQueryItem(name: "key", value: unikey)], cookie: nil) else {
+        guard let createURL = backendURL(base: backend, path: "/login/qr/create", queryItems: [
+            URLQueryItem(name: "key", value: unikey),
+            URLQueryItem(name: "channel", value: channel)
+        ], cookie: nil) else {
             throw QQServiceError.invalidURL
         }
-        let createBody = try await jsonGet(url: createURL)
+        let createBody = try await jsonGet(url: createURL, timeout: 8)
         let createData = jDict(createBody["data"])
         let qrimg = jStr(createData["qrimg"])
         var imageData: Data?
@@ -507,7 +587,7 @@ actor QQNetworkClient {
             URLQueryItem(name: "key", value: session.key),
             URLQueryItem(name: "channel", value: session.channel)
         ], cookie: nil) else { return .failed("链接错误") }
-        guard let body = try? await jsonGet(url: url, timeout: 12) else { return .failed("网络异常") }
+        guard let body = try? await jsonGet(url: url, timeout: 8) else { return .failed("网络异常") }
 
         if let b = body["body"] as? [String: Any] {
             let code = jInt(b["code"])
@@ -589,7 +669,7 @@ actor QQNetworkClient {
 
     func logout(backend: URL, cookie: String?) async {
         guard let url = backendURL(base: backend, path: "/logout", queryItems: [], cookie: cookie) else { return }
-        _ = try? await jsonGet(url: url, cookie: cookie)
+        _ = try? await jsonGet(url: url, cookie: cookie, timeout: 4)
     }
 }
 

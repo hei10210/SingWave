@@ -12,6 +12,7 @@ final class AppState: ObservableObject {
     @Published var backendConnected: Bool = false
     @Published var checkingBackend: Bool = false
     @Published var sessionCookie: String { didSet { if sessionCookie.isEmpty { KeychainStore.delete(key: "qq_session_cookie") } else { KeychainStore.save(key: "qq_session_cookie", value: sessionCookie) } } }
+    @Published var directCredential: DirectQMCredential?
 
     @Published var isLoggedIn: Bool = false
     @Published var nickname: String = ""
@@ -55,12 +56,24 @@ final class AppState: ObservableObject {
         backendURLString = (savedBackend?.isEmpty == false ? savedBackend! : "http://192.168.0.111:3200")
         backendEnabled = defaults.object(forKey: "singwave_backend_enabled") == nil ? true : defaults.bool(forKey: "singwave_backend_enabled")
         sessionCookie = KeychainStore.read(key: "qq_session_cookie") ?? ""
+        var savedDirect: DirectQMCredential? = nil
+        if let raw = KeychainStore.read(key: "qq_direct_credential"), let data = raw.data(using: .utf8) {
+            savedDirect = try? JSONDecoder().decode(DirectQMCredential.self, from: data)
+        }
+        directCredential = savedDirect
+        if let cred = savedDirect {
+            isLoggedIn = true
+            uin = cred.uin
+            nickname = "QQ \(cred.uin)"
+            avatarURL = cred.avatarURL?.absoluteString ?? ""
+        }
         recentSearches = defaults.stringArray(forKey: "singwave_recent_searches") ?? []
 
         player.backendURLProvider = { [weak self] in self?.activeBackendForPlayback }
         player.sessionCookieProvider = { [weak self] in self?.sessionCookie }
 
         Task { [weak self] in
+            await self?.network.setDirectCredential(savedDirect)
             await self?.bootstrap()
         }
 
@@ -99,9 +112,10 @@ final class AppState: ObservableObject {
     }
 
     func refreshBackendStatus() async {
+        await network.setDirectCredential(directCredential)
         guard let url = backendURL else {
             backendConnected = false
-            isLoggedIn = false
+            applyDirectProfileIfPresent()
             return
         }
         checkingBackend = true
@@ -109,28 +123,43 @@ final class AppState: ObservableObject {
         backendConnected = ok
         checkingBackend = false
 
+        var backendSessionLoggedIn = false
         if ok {
             let cookie = sessionCookie
-            let status = await network.fetchLoginStatus(backend: url, cookie: cookie)
-            isLoggedIn = status.loggedIn
-            nickname = status.nickname
-            avatarURL = status.avatar
-            uin = status.uin
-            if !status.loggedIn, !cookie.isEmpty {
-                // Token expired or invalid.
-                isLoggedIn = false
+            let status = cookie.isEmpty
+                ? LoginStatus(loggedIn: false, nickname: "", avatar: "", uin: "")
+                : await network.fetchLoginStatus(backend: url, cookie: cookie)
+            backendSessionLoggedIn = status.loggedIn
+            if status.loggedIn {
+                isLoggedIn = true
+                nickname = status.nickname
+                avatarURL = status.avatar
+                uin = status.uin
+            } else {
+                applyDirectProfileIfPresent()
             }
 
             async let home = network.fetchHomePlaylists(backend: url, cookie: cookie.isEmpty ? nil : cookie)
             async let hot = network.fetchHotSearches(backend: url, cookie: cookie.isEmpty ? nil : cookie)
             let (lists, keywords) = await (home, hot)
-            topLists = lists.toplists
-            recommendedPlaylists = lists.recommended
+            if !lists.toplists.isEmpty { topLists = lists.toplists }
+            if !lists.recommended.isEmpty { recommendedPlaylists = lists.recommended }
             if !keywords.isEmpty { hotSearches = keywords }
 
-            if isLoggedIn {
+            if backendSessionLoggedIn {
                 await loadUserCollections()
             }
+        } else {
+            applyDirectProfileIfPresent()
+        }
+    }
+
+    private func applyDirectProfileIfPresent() {
+        if let cred = directCredential {
+            isLoggedIn = true
+            uin = cred.uin
+            nickname = "QQ \(cred.uin)"
+            avatarURL = cred.avatarURL?.absoluteString ?? ""
         } else {
             isLoggedIn = false
         }
@@ -153,10 +182,23 @@ final class AppState: ObservableObject {
         await refreshBackendStatus()
     }
 
+    func applyDirectLogin(credential: DirectQMCredential) async {
+        if let data = try? JSONEncoder().encode(credential), let raw = String(data: data, encoding: .utf8) {
+            KeychainStore.save(key: "qq_direct_credential", value: raw)
+        }
+        directCredential = credential
+        await network.setDirectCredential(credential)
+        applyDirectProfileIfPresent()
+        await refreshBackendStatus()
+    }
+
     func logout() async {
-        if let url = backendURL {
+        if let url = backendURL, !sessionCookie.isEmpty {
             await network.logout(backend: url, cookie: sessionCookie)
         }
+        KeychainStore.delete(key: "qq_direct_credential")
+        directCredential = nil
+        await network.setDirectCredential(nil)
         sessionCookie = ""
         isLoggedIn = false
         nickname = ""

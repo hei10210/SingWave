@@ -113,11 +113,9 @@ struct ProfileView: View {
                 }
                 .buttonStyle(.plain)
 
-                if !app.backendConnected {
-                    Text("扫码登录需要连接后端服务（已默认填入本机局域网地址）")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(Theme.gold.opacity(0.85))
-                }
+                Text("手机 QQ 扫码无需电脑；QQ 音乐 / 微信扫码需电脑后端在线")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.white.opacity(0.45))
             }
         }
         .padding(18)
@@ -171,7 +169,7 @@ struct ProfileView: View {
                 .buttonStyle(.plain)
             }
 
-            Text("不连后端也能直接搜索、拉逐字歌词和免费歌曲；VIP 歌曲与扫码登录需连后端。")
+            Text("不连后端也能直接搜索、手机 QQ 扫码登录和播放；连电脑后端可同步歌单与喜欢歌曲。")
                 .font(.system(size: 11.5))
                 .foregroundStyle(.white.opacity(0.4))
         }
@@ -258,7 +256,7 @@ struct ProfileView: View {
     }
 
     private var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.1"
     }
 
     private func currentCacheSizeText() -> String {
@@ -287,8 +285,8 @@ struct QRLoginSheet: View {
     @EnvironmentObject var app: AppState
     @Environment(\.dismiss) private var dismiss
 
-    @State private var channel: String = "qqmusic"
-    @State private var availableChannels: [String] = ["qqmusic", "qq", "wechat"]
+    @State private var channel: String = "qq_direct"
+    @State private var availableChannels: [String] = ["qq_direct", "qqmusic", "wechat"]
     @State private var phase: QRPhase = .loading
     @State private var qrSession: QRLoginSession?
     @State private var qrImage: UIImage?
@@ -303,9 +301,9 @@ struct QRLoginSheet: View {
                     Text("QQ 音乐扫码登录")
                         .font(.system(size: 22, weight: .heavy, design: .rounded))
                         .foregroundStyle(.white)
-                    Text("支持 QQ 音乐 App、手机 QQ、微信扫码")
+                    Text(channel == "qq_direct" ? "手机 QQ 直接扫 · 无需电脑后端" : "此渠道需要电脑后端在线")
                         .font(.system(size: 12.5))
-                        .foregroundStyle(.white.opacity(0.5))
+                        .foregroundStyle(channel == "qq_direct" ? Theme.cyan.opacity(0.85) : .white.opacity(0.5))
                 }
                 .padding(.top, 28)
 
@@ -406,19 +404,6 @@ struct QRLoginSheet: View {
             .padding(.horizontal, 20)
         }
         .task {
-            guard let url = app.backendURL else {
-                statusMessage = "请先连接后端服务"
-                phase = .failed("未配置后端")
-                return
-            }
-            let channels = await app.network.fetchLoginChannels(backend: url)
-            if !channels.isEmpty {
-                availableChannels = ["qqmusic", "qq", "wechat"].filter { channels.contains($0) }
-                if availableChannels.isEmpty { availableChannels = channels }
-            }
-            if !availableChannels.contains(channel) {
-                channel = availableChannels.first ?? "qqmusic"
-            }
             await generate()
         }
         .onDisappear { pollTask?.cancel() }
@@ -426,8 +411,8 @@ struct QRLoginSheet: View {
 
     private func channelLabel(_ ch: String) -> String {
         switch ch {
-        case "qqmusic": return "QQ音乐 App"
-        case "qq": return "手机 QQ"
+        case "qq_direct": return "手机QQ"
+        case "qqmusic": return "QQ音乐"
         case "wechat": return "微信"
         default: return ch
         }
@@ -450,32 +435,47 @@ struct QRLoginSheet: View {
     @MainActor
     private func generate() async {
         pollTask?.cancel()
-        guard let backend = app.backendURL else {
-            phase = .failed("未连接后端")
-            statusMessage = "请先在「我的」页面确认后端服务地址可连接"
-            return
-        }
         phase = .loading
         statusMessage = "正在生成二维码…"
         qrImage = nil
+
+        if channel == "qq_direct" {
+            await generateDirectQR()
+            return
+        }
+
+        guard let backend = app.backendURL else {
+            let msg = "此渠道需电脑后端在线，建议切换到「手机QQ」"
+            phase = .failed(msg)
+            statusMessage = msg
+            return
+        }
 
         do {
             let session = try await app.network.startQRLogin(channel: channel, backend: backend)
             qrSession = session
             qrImage = UIImage(data: session.imageData)
             phase = .waiting
-            statusMessage = channel == "qqmusic" ? "请打开「QQ音乐」App 扫码" : (channel == "qq" ? "请打开「QQ」App 扫码" : "请打开「微信」扫码")
+            statusMessage = channel == "qqmusic" ? "请打开「QQ音乐」App 扫码" : "请打开「微信」扫码"
 
             let currentSession = session
             pollTask = Task {
+                var networkFailures = 0
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: 2_000_000_000)
                     if Task.isCancelled { return }
                     let result = await app.network.checkQRLogin(session: currentSession, backend: backend)
                     if Task.isCancelled { return }
                     await MainActor.run {
+                        if case .failed(let msg) = result, msg == "网络异常" {
+                            networkFailures += 1
+                            if networkFailures < 5 { return }
+                        } else {
+                            networkFailures = 0
+                        }
                         switch result {
                         case .waiting:
+                            if case .scanned = self.phase { return }
                             self.phase = .waiting
                         case .scanned:
                             self.phase = .scanned
@@ -502,8 +502,70 @@ struct QRLoginSheet: View {
                 }
             }
         } catch {
-            phase = .failed(error.localizedDescription)
-            statusMessage = error.localizedDescription
+            let msg = "电脑后端连接失败，可切换到「手机QQ」免电脑扫码"
+            phase = .failed(msg)
+            statusMessage = msg
+        }
+    }
+
+    @MainActor
+    private func generateDirectQR() async {
+        do {
+            let result = try await PtloginQRService.shared.createQR()
+            qrImage = UIImage(data: result.imageData)
+            phase = .waiting
+            statusMessage = "请打开「手机 QQ」扫码并确认登录"
+
+            let qrsig = result.qrsig
+            pollTask = Task {
+                var networkFailures = 0
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    if Task.isCancelled { return }
+                    do {
+                        let state = try await PtloginQRService.shared.poll(qrsig: qrsig)
+                        if Task.isCancelled { return }
+                        networkFailures = 0
+                        await MainActor.run {
+                            switch state {
+                            case .waiting:
+                                if case .scanned = self.phase { return }
+                                self.phase = .waiting
+                            case .scanned:
+                                self.phase = .scanned
+                                self.statusMessage = "已扫码，请在手机 QQ 上点「同意登录」"
+                            case .expired:
+                                self.phase = .expired
+                                self.statusMessage = "二维码已过期，点击刷新"
+                                self.pollTask?.cancel()
+                            case .authorized(let credential):
+                                self.phase = .confirmed
+                                self.statusMessage = "登录成功"
+                                self.pollTask?.cancel()
+                                Task {
+                                    await self.app.applyDirectLogin(credential: credential)
+                                    try? await Task.sleep(nanoseconds: 600_000_000)
+                                    self.dismiss()
+                                }
+                            }
+                        }
+                    } catch {
+                        if Task.isCancelled { return }
+                        networkFailures += 1
+                        if networkFailures >= 5 {
+                            await MainActor.run {
+                                self.phase = .failed("网络连接不稳定，请重试")
+                                self.statusMessage = "网络连接不稳定，请点击重新获取"
+                            }
+                            return
+                        }
+                    }
+                }
+            }
+        } catch {
+            let msg = "二维码生成失败：\(error.localizedDescription)"
+            phase = .failed(msg)
+            statusMessage = msg
         }
     }
 }
