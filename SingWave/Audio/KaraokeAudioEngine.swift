@@ -69,6 +69,10 @@ final class KaraokeAudioEngine: NSObject {
         setupMicDownstreamOnce()
         configureEQNodes()
         applyReverbPreset()
+        musicTimePitch.overlap = 8
+        micDelay.delayTime = 0.18
+        micDelay.feedback = 25
+        micDelay.lowPassCutoff = 7000
         NotificationCenter.default.addObserver(
             self, selector: #selector(handleRouteChange(_:)),
             name: AVAudioSession.routeChangeNotification, object: nil
@@ -76,6 +80,10 @@ final class KaraokeAudioEngine: NSObject {
         NotificationCenter.default.addObserver(
             self, selector: #selector(handleInterruption(_:)),
             name: AVAudioSession.interruptionNotification, object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(handleMediaReset(_:)),
+            name: AVAudioSession.mediaServicesWereResetNotification, object: nil
         )
         NotificationCenter.default.addObserver(
             self, selector: #selector(handleConfigurationChange(_:)),
@@ -232,6 +240,8 @@ final class KaraokeAudioEngine: NSObject {
             return
         }
         guard micGranted, !micInputConnected else { return }
+        // Opt out of automatic voice processing so iOS does not switch output to HFP or duck music.
+        try? engine.inputNode.setVoiceProcessingEnabled(false)
         // `format: nil` lets AVAudioEngine use native hardware input format and insert conversion.
         engine.connect(engine.inputNode, to: micEQ, format: nil)
         micInputConnected = true
@@ -435,12 +445,12 @@ final class KaraokeAudioEngine: NSObject {
         }
     }
 
-    func setMicVolume(_ value: Float) {
-        micGainMixer.outputVolume = max(0, min(2.5, value))
+    func setMicVolume(_ value: Double) {
+        micGainMixer.outputVolume = Float(max(0, min(3.0, value)))
     }
 
-    func setMusicVolume(_ value: Float) {
-        musicGainMixer.outputVolume = max(0, min(1.5, value))
+    func setMusicVolume(_ value: Double) {
+        musicGainMixer.outputVolume = Float(max(0, min(2.0, value)))
     }
 
     func setPitch(semitones: Double) {
@@ -452,18 +462,21 @@ final class KaraokeAudioEngine: NSObject {
 
     func setReverb(presetRawValue: Int, wetMix: Double) {
         currentReverbRaw = presetRawValue
-        applyReverbPreset()
-        micReverb.wetDryMix = Float(max(0, min(100, wetMix)))
+        if presetRawValue <= 0 || wetMix <= 0.5 {
+            micReverb.bypass = true
+            lastAppliedReverbPresetRaw = -1
+        } else {
+            micReverb.bypass = false
+            applyReverbPreset()
+            micReverb.wetDryMix = Float(max(0, min(100, wetMix)))
+        }
     }
 
     private func applyReverbPreset() {
-        let presets: [AVAudioUnitReverbPreset] = [
-            .largeHall, .largeHall2, .mediumHall, .smallRoom,
-            .mediumChamber, .cathedral, .plate, .largeChamber
-        ]
         if lastAppliedReverbPresetRaw != currentReverbRaw {
             lastAppliedReverbPresetRaw = currentReverbRaw
-            micReverb.loadFactoryPreset(presets[max(0, min(presets.count - 1, currentReverbRaw))])
+            let preset = reverbPresetItems.first(where: { $0.id == currentReverbRaw })?.preset ?? .largeRoom
+            micReverb.loadFactoryPreset(preset)
         }
     }
 
@@ -542,6 +555,21 @@ final class KaraokeAudioEngine: NSObject {
             let options = (note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt) ?? 0
             if AVAudioSession.InterruptionOptions(rawValue: options).contains(.shouldResume) {
                 DispatchQueue.main.async { [weak self] in self?.resume() }
+            }
+        }
+    }
+
+    @objc private func handleMediaReset(_ note: Notification) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.micInputConnected = false
+            do {
+                try self.configureSession(preferBluetoothMic: self.currentPreferBluetoothMic)
+                self.ensureMicChain()
+                try self.startEngineIfNeeded()
+                if self.playing { self.musicPlayer.play() }
+            } catch {
+                self.onPlaybackError?(error.localizedDescription)
             }
         }
     }
