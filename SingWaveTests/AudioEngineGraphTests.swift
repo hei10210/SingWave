@@ -67,17 +67,17 @@ final class AudioEngineGraphTests: XCTestCase {
 
         let sourcePlayer = AVAudioPlayerNode()
         karaoke.engine.attach(sourcePlayer)
-        await sourcePlayer.scheduleBuffer(monoBuf, at: nil, options: .loops)
         karaoke.rebuildConnections(
             fileFormat: file.processingFormat,
             includeMic: true,
             micSourceOverride: sourcePlayer,
             micSourceFormat: monoFmt
         )
+        sourcePlayer.scheduleBuffer(monoBuf, at: nil, options: .loops)
         karaoke.engine.prepare()
         try karaoke.engine.start()
         XCTAssertTrue(karaoke.engine.isRunning)
-        await sourcePlayer.play()
+        sourcePlayer.play()
 
         try await Task.sleep(nanoseconds: 300_000_000)
         XCTAssertTrue(karaoke.engine.isRunning, "Engine with mic stereo bridge stopped unexpectedly")
