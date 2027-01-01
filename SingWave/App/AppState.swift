@@ -180,26 +180,33 @@ final class AppState: ObservableObject {
         isLoadingCollections = true
         defer { isLoadingCollections = false }
 
-        async let directPlaylistsTask: [SongPlaylist] = {
-            guard let cred = directCredential else { return [] }
-            return await network.fetchDirectUserPlaylists(credential: cred)
-        }()
-        async let directLikedTask: [Song] = {
-            guard let cred = directCredential else { return [] }
-            return await network.fetchDirectLikedSongs(credential: cred)
-        }()
-        async let backendPlaylistsTask: [SongPlaylist] = {
-            guard isBackendSessionLoggedIn, let url = backendURL, !sessionCookie.isEmpty else { return [] }
-            return await network.fetchUserPlaylists(backend: url, cookie: sessionCookie, uin: uin)
-        }()
-        async let backendLikedTask: [Song] = {
-            guard isBackendSessionLoggedIn, let url = backendURL, !sessionCookie.isEmpty else { return [] }
-            return await network.fetchLikedSongs(backend: url, cookie: sessionCookie)
-        }()
-        async let dailyTask: [Song] = {
-            guard isBackendSessionLoggedIn, let url = backendURL, !sessionCookie.isEmpty else { return [] }
-            return await network.fetchDailySongs(backend: url, cookie: sessionCookie)
-        }()
+        let net = network
+        let directCred = directCredential
+        let doBackend = isBackendSessionLoggedIn && backendURL != nil && !sessionCookie.isEmpty
+        let baseURL = backendURL
+        let cookie = sessionCookie
+        let userUin = uin
+
+        async let directPlaylistsTask: [SongPlaylist] = Task {
+            guard let cred = directCred else { return [] }
+            return await net.fetchDirectUserPlaylists(credential: cred)
+        }.value
+        async let directLikedTask: [Song] = Task {
+            guard let cred = directCred else { return [] }
+            return await net.fetchDirectLikedSongs(credential: cred)
+        }.value
+        async let backendPlaylistsTask: [SongPlaylist] = Task {
+            guard doBackend, let url = baseURL else { return [] }
+            return await net.fetchUserPlaylists(backend: url, cookie: cookie, uin: userUin)
+        }.value
+        async let backendLikedTask: [Song] = Task {
+            guard doBackend, let url = baseURL else { return [] }
+            return await net.fetchLikedSongs(backend: url, cookie: cookie)
+        }.value
+        async let dailyTask: [Song] = Task {
+            guard doBackend, let url = baseURL else { return [] }
+            return await net.fetchDailySongs(backend: url, cookie: cookie)
+        }.value
 
         let (directPlaylists, directLiked, backendPlaylists, backendLiked, daily) = await (
             directPlaylistsTask, directLikedTask, backendPlaylistsTask, backendLikedTask, dailyTask
