@@ -73,7 +73,7 @@ final class AudioEngineGraphTests: XCTestCase {
             micSourceOverride: sourcePlayer,
             micSourceFormat: monoFmt
         )
-        sourcePlayer.scheduleBuffer(monoBuf, at: nil, options: .loops)
+        await sourcePlayer.scheduleBuffer(monoBuf, at: nil, options: .loops)
         karaoke.engine.prepare()
         try karaoke.engine.start()
         XCTAssertTrue(karaoke.engine.isRunning)
