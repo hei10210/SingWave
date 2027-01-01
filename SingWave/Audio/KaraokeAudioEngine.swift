@@ -14,14 +14,16 @@ enum KaraokeAudioError: LocalizedError {
 }
 
 /// Real-time karaoke mixer:
-///  - Music: AVAudioPlayerNode -> TimePitch (key shift) -> 10-band EQ -> MusicVolume -> mainMixer
-///  - Mic:   inputNode -> MicEQ -> Reverb -> Delay -> MicVolume -> mainMixer
-/// Design rules learned from device testing:
-///  1. `setPreferredIOBufferDuration` failure on Bluetooth A2DP must NEVER skip `setActive(true)`.
-///  2. Never install a tap on `mainMixerNode` (known to stall output with hardware input attached).
-///  3. Connect `inputNode` with `format: nil` and build mic chain idempotently (not rebuilt per song).
-///  4. Engine start errors are thrown / reported, never swallowed while UI pretends to play.
-///  5. Playback position comes from real rendered frames (`lastRenderTime`/`playerTime`).
+///  - Music: AVAudioPlayerNode -> TimePitch -> 10-band EQ -> MusicMixer -> mainMixer
+///  - Mic:   inputNode -> MicInputMixer (mono->stereo bridge) -> MicEQ -> Reverb -> Delay -> MicMixer -> mainMixer
+/// Hard-won format rules (fixes -10868 kAudioUnitErr_InvalidFormat):
+///  1. AVAudioUnitReverb only accepts 2-channel stereo input; raw mic is 1ch mono.
+///     Route mic through `micInputMixer` (an AVAudioMixerNode) which converts mono & sample rate
+///     to an explicit stereo float32 `outFmt` matching hardware output sample rate.
+///  2. Never pre-connect downstream edges with `format: nil` at init and later change upstream rate.
+///     Rebuild graph edges topologically while engine is stopped, using `file.processingFormat`
+///     on the music unit chain and `musicGainMixer` for final sample-rate conversion to `outFmt`.
+///  3. Never install tap on `mainMixerNode`; keep `setPreferredIOBufferDuration` non-fatal.
 final class KaraokeAudioEngine: NSObject {
     let engine = AVAudioEngine()
 
@@ -31,7 +33,8 @@ final class KaraokeAudioEngine: NSObject {
     private let musicEQ = AVAudioUnitEQ(numberOfBands: 10)
     private let musicGainMixer = AVAudioMixerNode()
 
-    // Mic chain
+    // Mic chain (`micInputMixer` bridges mono hardware input to stereo effect chain)
+    private let micInputMixer = AVAudioMixerNode()
     private let micEQ = AVAudioUnitEQ(numberOfBands: 10)
     private let micReverb = AVAudioUnitReverb()
     private let micDelay = AVAudioUnitDelay()
@@ -45,34 +48,43 @@ final class KaraokeAudioEngine: NSObject {
     private var loadGeneration: UInt64 = 0
     private var generationLock = NSLock()
 
-    private var micInputConnected = false
+    private var micConnected = false
     private var tapsInstalled = false
     private var currentPreferBluetoothMic = false
     private var currentPitchCents: Float = 0
-    private var currentMusicBands: [Double] = Array(repeating: 0, count: 10)
-    private var currentMicBands: [Double] = Array(repeating: 0, count: 10)
     private var currentReverbRaw = 0
     private var lastAppliedReverbPresetRaw: Int = -1
+    private var isRecoveringGraph = false
 
     var onTrackFinished: (() -> Void)?
     var onMicLevel: ((Float) -> Void)?
     var onSpectrum: (([Float]) -> Void)?
     var onRouteChanged: (() -> Void)?
     var onPlaybackError: ((String) -> Void)?
+    var onWarning: ((String) -> Void)?
     var onPlaybackInterrupted: (() -> Void)?
 
     private let eqFrequencies: [Float] = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
 
     override init() {
         super.init()
-        setupMusicChainOnce()
-        setupMicDownstreamOnce()
+        attachAllNodes()
         configureEQNodes()
-        applyReverbPreset()
-        musicTimePitch.overlap = 8
+        micReverb.wetDryMix = 22
+        micReverb.bypass = false
         micDelay.delayTime = 0.18
         micDelay.feedback = 25
         micDelay.lowPassCutoff = 7000
+        micDelay.wetDryMix = 20
+        micDelay.bypass = true
+        musicTimePitch.pitch = 0
+        musicTimePitch.rate = 1
+        musicTimePitch.overlap = 8
+        musicTimePitch.bypass = true
+        musicGainMixer.outputVolume = 0.85
+        micGainMixer.outputVolume = 1.0
+        engine.mainMixerNode.outputVolume = 1.0
+
         NotificationCenter.default.addObserver(
             self, selector: #selector(handleRouteChange(_:)),
             name: AVAudioSession.routeChangeNotification, object: nil
@@ -95,51 +107,81 @@ final class KaraokeAudioEngine: NSObject {
         NotificationCenter.default.removeObserver(self)
     }
 
-    // MARK: - Static graph (built once)
+    // MARK: - Graph topology
 
-    private func setupMusicChainOnce() {
-        let main = engine.mainMixerNode
-        engine.attach(musicPlayer)
-        engine.attach(musicTimePitch)
-        engine.attach(musicEQ)
-        engine.attach(musicGainMixer)
-        engine.connect(musicTimePitch, to: musicEQ, format: nil)
-        engine.connect(musicEQ, to: musicGainMixer, format: nil)
-        engine.connect(musicGainMixer, to: main, format: nil)
-        musicGainMixer.outputVolume = 0.85
-        musicTimePitch.bypass = true
-        main.outputVolume = 1.0
-    }
-
-    private func setupMicDownstreamOnce() {
-        engine.attach(micEQ)
-        engine.attach(micReverb)
-        engine.attach(micDelay)
-        engine.attach(micGainMixer)
-        engine.connect(micEQ, to: micReverb, format: nil)
-        engine.connect(micReverb, to: micDelay, format: nil)
-        engine.connect(micDelay, to: micGainMixer, format: nil)
-        engine.connect(micGainMixer, to: engine.mainMixerNode, format: nil)
-        micGainMixer.outputVolume = 1.0
-        micDelay.bypass = true
+    private func attachAllNodes() {
+        [musicPlayer, musicTimePitch, musicEQ, musicGainMixer,
+         micInputMixer, micEQ, micReverb, micDelay, micGainMixer].forEach {
+            engine.attach($0)
+        }
     }
 
     private func configureEQNodes() {
         for (index, freq) in eqFrequencies.enumerated() {
-            let band = micEQ.bands[index]
-            band.filterType = .parametric
-            band.frequency = freq
-            band.bandwidth = 1.0
-            band.gain = 0
-            band.bypass = false
-
-            let mBand = musicEQ.bands[index]
-            mBand.filterType = .parametric
-            mBand.frequency = freq
-            mBand.bandwidth = 1.0
-            mBand.gain = 0
-            mBand.bypass = false
+            for eq in [micEQ, musicEQ] {
+                let band = eq.bands[index]
+                band.filterType = .parametric
+                band.frequency = freq
+                band.bandwidth = 1.0
+                band.gain = 0
+                band.bypass = false
+            }
         }
+        micEQ.globalGain = 0
+        musicEQ.globalGain = 0
+    }
+
+    private func stereoOutputFormat() -> AVAudioFormat {
+        var sr = engine.mainMixerNode.outputFormat(forBus: 0).sampleRate
+        if sr < 8000 { sr = AVAudioSession.sharedInstance().sampleRate }
+        if sr < 8000 { sr = 48000 }
+        return AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sr, channels: 2, interleaved: false)
+            ?? AVAudioFormat(standardFormatWithSampleRate: sr, channels: 2)!
+    }
+
+    /// Rebuild all graph edges from source to sink. MUST be called while `engine.isRunning == false`.
+    func rebuildConnections(fileFormat: AVAudioFormat?, includeMic: Bool) {
+        precondition(!engine.isRunning, "rebuildConnections must run while engine is stopped")
+
+        // Disconnect every edge we own cleanly (engine is stopped).
+        engine.disconnectNodeOutput(engine.inputNode)
+        engine.disconnectNodeOutput(micInputMixer)
+        engine.disconnectNodeOutput(micEQ)
+        engine.disconnectNodeOutput(micReverb)
+        engine.disconnectNodeOutput(micDelay)
+        engine.disconnectNodeOutput(micGainMixer)
+        engine.disconnectNodeOutput(musicPlayer)
+        engine.disconnectNodeOutput(musicTimePitch)
+        engine.disconnectNodeOutput(musicEQ)
+        engine.disconnectNodeOutput(musicGainMixer)
+        micConnected = false
+
+        let outFmt = stereoOutputFormat()
+        engine.mainMixerNode.outputVolume = 1.0
+
+        // Mic chain: mixer converts mono + hardware sample rate to stereo outFmt before Reverb.
+        if includeMic {
+            try? engine.inputNode.setVoiceProcessingEnabled(false)
+            engine.connect(engine.inputNode, to: micInputMixer, format: nil)
+            engine.connect(micInputMixer, to: micEQ, format: outFmt)
+            engine.connect(micEQ, to: micReverb, format: outFmt)
+            engine.connect(micReverb, to: micDelay, format: outFmt)
+            engine.connect(micDelay, to: micGainMixer, format: outFmt)
+            engine.connect(micGainMixer, to: engine.mainMixerNode, format: outFmt)
+            micConnected = true
+        }
+
+        // Music chain: player/timePitch/EQ run at file's processingFormat; musicGainMixer converts to outFmt.
+        let mf: AVAudioFormat
+        if let fileFormat, fileFormat.channelCount > 0, fileFormat.sampleRate > 0 {
+            mf = fileFormat
+        } else {
+            mf = outFmt
+        }
+        engine.connect(musicPlayer, to: musicTimePitch, format: mf)
+        engine.connect(musicTimePitch, to: musicEQ, format: mf)
+        engine.connect(musicEQ, to: musicGainMixer, format: mf)
+        engine.connect(musicGainMixer, to: engine.mainMixerNode, format: outFmt)
     }
 
     private func installTapsIfNeeded() {
@@ -150,17 +192,22 @@ final class KaraokeAudioEngine: NSObject {
             guard let self = self, let data = buffer.floatChannelData else { return }
             let count = Int(buffer.frameLength)
             guard count > 0 else { return }
+            let channels = max(1, Int(buffer.format.channelCount))
             var sum: Float = 0
-            let channels = Int(buffer.format.channelCount)
-            for ch in 0..<max(1, channels) {
+            for ch in 0..<channels {
                 let ptr = data[ch]
-                for i in 0..<count { sum += ptr[i] * ptr[i] }
+                var i = 0
+                while i < count {
+                    sum += ptr[i] * ptr[i]
+                    i += 2
+                }
             }
-            let rms = sqrtf(sum / Float(count * max(1, channels)))
+            let samples = Float(count * channels) / 2.0
+            let rms = sqrtf(sum / max(1, samples))
             DispatchQueue.main.async { self.onMicLevel?(min(1.0, rms * 6.0)) }
         }
 
-        // Spectrum from music output bus (never from mainMixerNode!) via Goertzel band energies.
+        // Spectrum from musicGainMixer output bus (never mainMixerNode) via Goertzel filters.
         var spectrumCacheSR: Double = 0
         var coeffs: [Double] = []
         let spectrumFreqs: [Double] = [40, 70, 120, 180, 260, 380, 550, 800, 1100, 1600, 2300, 3200, 4500, 6500, 9500, 13000]
@@ -197,13 +244,11 @@ final class KaraokeAudioEngine: NSObject {
 
     // MARK: - Session & Engine lifecycle
 
-    private func configureSession(preferBluetoothMic: Bool) throws {
+    private func configureSession(preferBluetoothMic: Bool, useMic: Bool? = nil) throws {
         let session = AVAudioSession.sharedInstance()
-        let micGranted = session.recordPermission == .granted
+        let micGranted = useMic ?? (session.recordPermission == .granted)
         let category: AVAudioSession.Category = micGranted ? .playAndRecord : .playback
-        let options: AVAudioSession.CategoryOptions = micGranted
-            ? [.allowBluetoothA2DP, .allowAirPlay, .defaultToSpeaker]
-            : [.allowBluetoothA2DP, .allowAirPlay, .defaultToSpeaker]
+        let options: AVAudioSession.CategoryOptions = [.allowBluetoothA2DP, .allowAirPlay, .defaultToSpeaker]
 
         do {
             try session.setCategory(category, mode: .default, options: options)
@@ -211,14 +256,10 @@ final class KaraokeAudioEngine: NSObject {
             throw KaraokeAudioError.sessionFailed("设置音频会话失败：\(error.localizedDescription)")
         }
 
-        // Non-fatal: many Bluetooth speakers reject 20ms IO buffer request.
-        // Previously `try` here jumped over `setActive(true)` and caused 100% silence.
         try? session.setPreferredIOBufferDuration(0.02)
-
         do {
             try session.setActive(true, options: .notifyOthersOnDeactivation)
         } catch {
-            // Retry plain setActive once (interruption settling).
             do {
                 try session.setActive(true)
             } catch {
@@ -231,65 +272,78 @@ final class KaraokeAudioEngine: NSObject {
         }
     }
 
-    private func ensureMicChain() {
-        let micGranted = AVAudioSession.sharedInstance().recordPermission == .granted
-        if micInputConnected && !micGranted {
-            // Permission revoked: disconnect input node only, keep downstream chain intact.
-            engine.disconnectNodeInput(micEQ)
-            micInputConnected = false
-            return
-        }
-        guard micGranted, !micInputConnected else { return }
-        // Opt out of automatic voice processing so iOS does not switch output to HFP or duck music.
-        try? engine.inputNode.setVoiceProcessingEnabled(false)
-        // `format: nil` lets AVAudioEngine use native hardware input format and insert conversion.
-        engine.connect(engine.inputNode, to: micEQ, format: nil)
-        micInputConnected = true
-    }
-
-    private func startEngineIfNeeded() throws {
+    private func rawStartEngine() throws {
         installTapsIfNeeded()
-        guard !engine.isRunning else { return }
         engine.prepare()
-        do {
-            try engine.start()
-        } catch {
-            // Clean restart once on configuration change failure
-            engine.stop()
-            engine.prepare()
-            do {
-                try engine.start()
-            } catch {
-                throw KaraokeAudioError.engineStartFailed("音频引擎启动失败：\(error.localizedDescription)")
-            }
-        }
+        try engine.start()
         guard engine.isRunning else {
             throw KaraokeAudioError.engineStartFailed("音频引擎未能进入运行状态")
         }
     }
 
+    /// Stop engine, rebuild connections with current file format, and start.
+    /// If mic chain causes a format error, fall back to music-only so playback still produces sound.
+    private func startGraph(fileFormat: AVAudioFormat?, preferMic: Bool) throws {
+        if engine.isRunning { engine.stop() }
+        musicPlayer.stop()
+
+        let micAllowed = preferMic && AVAudioSession.sharedInstance().recordPermission == .granted
+        if micAllowed {
+            do {
+                try configureSession(preferBluetoothMic: currentPreferBluetoothMic, useMic: true)
+                rebuildConnections(fileFormat: fileFormat, includeMic: true)
+                try rawStartEngine()
+                return
+            } catch {
+                engine.stop()
+                // Fallback: keep accompaniment working even if hardware mic route rejects format.
+                try? configureSession(preferBluetoothMic: currentPreferBluetoothMic, useMic: false)
+                rebuildConnections(fileFormat: fileFormat, includeMic: false)
+                do {
+                    try rawStartEngine()
+                    onWarning?("麦克风链路暂时不可用，已先播放伴奏（\(Self.friendlyErrorBrief(error))）")
+                    return
+                } catch {
+                    throw error
+                }
+            }
+        } else {
+            try configureSession(preferBluetoothMic: currentPreferBluetoothMic, useMic: false)
+            rebuildConnections(fileFormat: fileFormat, includeMic: false)
+            try rawStartEngine()
+        }
+    }
+
+    private static func friendlyErrorBrief(_ error: Error) -> String {
+        let ns = error as NSError
+        if ns.code == -10868 {
+            return "输入格式不匹配 -10868"
+        }
+        return "错误 \(ns.code)"
+    }
+
     var isEngineRunning: Bool { engine.isRunning }
     var isActivelyPlaying: Bool { playing && engine.isRunning }
+    func musicPlayerStopForTest() { musicPlayer.stop() }
 
     func refreshMicChain(preferBluetoothMic: Bool? = nil) {
         if let prefer = preferBluetoothMic { currentPreferBluetoothMic = prefer }
+        let wasPlaying = playing
+        let pos = currentPosition
+        let fmt = audioFile?.processingFormat
+        if wasPlaying { pause() }
         do {
-            try configureSession(preferBluetoothMic: currentPreferBluetoothMic)
-            if micInputConnected || AVAudioSession.sharedInstance().recordPermission == .granted {
-                let wasRunning = engine.isRunning
-                if wasRunning { engine.stop() }
-                if micInputConnected {
-                    engine.disconnectNodeInput(micEQ)
-                    micInputConnected = false
-                }
-                ensureMicChain()
-                if wasRunning {
-                    engine.prepare()
-                    try engine.start()
-                }
+            try startGraph(fileFormat: fmt, preferMic: true)
+            if wasPlaying, audioFile != nil {
+                anchorPosition = pos
+                scheduleSegment(from: pos, gen: currentGeneration)
+                musicPlayer.play()
+                anchorHostTime = ProcessInfo.processInfo.systemUptime
+                playing = true
             }
             onRouteChanged?()
         } catch {
+            playing = false
             onPlaybackError?(error.localizedDescription)
         }
     }
@@ -302,25 +356,21 @@ final class KaraokeAudioEngine: NSObject {
         let gen = loadGeneration
         generationLock.unlock()
 
-        try configureSession(preferBluetoothMic: currentPreferBluetoothMic)
-        ensureMicChain()
-
         let file = try AVAudioFile(forReading: fileURL)
-        let fileSampleRate = file.processingFormat.sampleRate > 0 ? file.processingFormat.sampleRate : file.fileFormat.sampleRate
-        duration = Double(file.length) / max(1, fileSampleRate)
+        let sr = file.processingFormat.sampleRate > 0 ? file.processingFormat.sampleRate : file.fileFormat.sampleRate
+        duration = Double(file.length) / max(1, sr)
 
-        musicPlayer.stop()
-        engine.disconnectNodeOutput(musicPlayer)
-        engine.connect(musicPlayer, to: musicTimePitch, format: file.processingFormat)
-
-        try startEngineIfNeeded()
+        try startGraph(fileFormat: file.processingFormat, preferMic: true)
 
         audioFile = file
-        anchorPosition = startAt
-        scheduleSegment(from: startAt, gen: gen)
+        anchorPosition = max(0, startAt)
+        scheduleSegment(from: anchorPosition, gen: gen)
         musicPlayer.play()
         anchorHostTime = ProcessInfo.processInfo.systemUptime
         playing = true
+        guard engine.isRunning else {
+            throw KaraokeAudioError.engineStartFailed("音频引擎启动后未运行")
+        }
     }
 
     private func scheduleSegment(from offset: TimeInterval, gen: UInt64) {
@@ -336,8 +386,9 @@ final class KaraokeAudioEngine: NSObject {
                 self.generationLock.lock()
                 let currentGen = self.loadGeneration
                 self.generationLock.unlock()
-                guard gen == currentGen else { return }
+                guard gen == currentGen, self.playing else { return }
                 self.playing = false
+                self.anchorPosition = self.duration
                 self.onTrackFinished?()
             }
         }
@@ -353,9 +404,13 @@ final class KaraokeAudioEngine: NSObject {
     func resume() {
         guard audioFile != nil, !playing else { return }
         do {
-            try configureSession(preferBluetoothMic: currentPreferBluetoothMic)
-            ensureMicChain()
-            try startEngineIfNeeded()
+            if !engine.isRunning {
+                try startGraph(fileFormat: audioFile?.processingFormat, preferMic: true)
+            } else {
+                try configureSession(preferBluetoothMic: currentPreferBluetoothMic)
+            }
+            if anchorPosition >= duration - 0.2 { anchorPosition = 0 }
+            musicPlayer.stop()
             scheduleSegment(from: anchorPosition, gen: currentGeneration)
             musicPlayer.play()
             anchorHostTime = ProcessInfo.processInfo.systemUptime
@@ -373,6 +428,7 @@ final class KaraokeAudioEngine: NSObject {
     }
 
     func seek(to seconds: TimeInterval) {
+        guard let file = audioFile else { return }
         let clamped = max(0, min(duration, seconds))
         let wasPlaying = playing
         let gen: UInt64 = {
@@ -384,14 +440,17 @@ final class KaraokeAudioEngine: NSObject {
         }()
         musicPlayer.stop()
         anchorPosition = clamped
+        playing = wasPlaying
         if wasPlaying {
             do {
-                try configureSession(preferBluetoothMic: currentPreferBluetoothMic)
-                try startEngineIfNeeded()
+                if !engine.isRunning {
+                    try startGraph(fileFormat: file.processingFormat, preferMic: true)
+                } else {
+                    try configureSession(preferBluetoothMic: currentPreferBluetoothMic)
+                }
                 scheduleSegment(from: clamped, gen: gen)
                 musicPlayer.play()
                 anchorHostTime = ProcessInfo.processInfo.systemUptime
-                playing = true
             } catch {
                 playing = false
                 onPlaybackError?(error.localizedDescription)
@@ -420,7 +479,6 @@ final class KaraokeAudioEngine: NSObject {
                 return duration > 0 ? min(duration, pos) : max(0, pos)
             }
         }
-        // Fallback to wall clock only if render timestamps not yet available
         let elapsed = ProcessInfo.processInfo.systemUptime - anchorHostTime
         let pos = anchorPosition + max(0, elapsed)
         return duration > 0 ? min(duration, pos) : pos
@@ -429,12 +487,10 @@ final class KaraokeAudioEngine: NSObject {
     // MARK: - Parameters
 
     func setMicEQ(bands: [Double]) {
-        currentMicBands = bands
         applyEQ(micEQ, bands: bands)
     }
 
     func setMusicEQ(bands: [Double]) {
-        currentMusicBands = bands
         applyEQ(musicEQ, bands: bands)
     }
 
@@ -519,25 +575,44 @@ final class KaraokeAudioEngine: NSObject {
         }
     }
 
-    // MARK: - Notifications
+    // MARK: - Recovery & Notifications
+
+    private func recoverAfterRouteEvent() {
+        guard !isRecoveringGraph else { return }
+        guard playing, audioFile != nil else {
+            onRouteChanged?()
+            return
+        }
+        isRecoveringGraph = true
+        defer { isRecoveringGraph = false }
+        let pos = currentPosition
+        let gen = currentGeneration
+        musicPlayer.stop()
+        playing = false
+        do {
+            try startGraph(fileFormat: audioFile?.processingFormat, preferMic: true)
+            anchorPosition = pos
+            scheduleSegment(from: pos, gen: gen)
+            musicPlayer.play()
+            anchorHostTime = ProcessInfo.processInfo.systemUptime
+            playing = true
+            onRouteChanged?()
+        } catch {
+            playing = false
+            onPlaybackError?(error.localizedDescription)
+        }
+    }
 
     @objc private func handleRouteChange(_ note: Notification) {
-        let typeValue = (note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt)
+        let reason = (note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt) ?? 0
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
-            self.onRouteChanged?()
-            try? self.configureSession(preferBluetoothMic: self.currentPreferBluetoothMic)
-            if self.playing, !self.engine.isRunning {
-                // Route switch stopped engine: restart cleanly
-                do {
-                    try self.startEngineIfNeeded()
-                    self.musicPlayer.play()
-                } catch {
-                    self.playing = false
-                    self.onPlaybackError?("切换音频设备后播放中断：\(error.localizedDescription)")
-                }
+            // Ignore override events (e.g. our own forceSpeaker toggle) to avoid feedback loops.
+            if reason == AVAudioSession.RouteChangeReason.override.rawValue {
+                self.onRouteChanged?()
+                return
             }
-            _ = typeValue
+            self.recoverAfterRouteEvent()
         }
     }
 
@@ -545,12 +620,11 @@ final class KaraokeAudioEngine: NSObject {
         guard let typeValue = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
               let type = AVAudioSession.InterruptionType(rawValue: typeValue) else { return }
         if type == .began {
-            anchorPosition = currentPosition
+            let pos = currentPosition
             musicPlayer.pause()
             playing = false
-            DispatchQueue.main.async { [weak self] in
-                self?.onPlaybackInterrupted?()
-            }
+            anchorPosition = pos
+            DispatchQueue.main.async { [weak self] in self?.onPlaybackInterrupted?() }
         } else if type == .ended {
             let options = (note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt) ?? 0
             if AVAudioSession.InterruptionOptions(rawValue: options).contains(.shouldResume) {
@@ -560,34 +634,10 @@ final class KaraokeAudioEngine: NSObject {
     }
 
     @objc private func handleMediaReset(_ note: Notification) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
-            self.micInputConnected = false
-            do {
-                try self.configureSession(preferBluetoothMic: self.currentPreferBluetoothMic)
-                self.ensureMicChain()
-                try self.startEngineIfNeeded()
-                if self.playing { self.musicPlayer.play() }
-            } catch {
-                self.onPlaybackError?(error.localizedDescription)
-            }
-        }
+        DispatchQueue.main.async { [weak self] in self?.recoverAfterRouteEvent() }
     }
 
     @objc private func handleConfigurationChange(_ note: Notification) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
-            self.onRouteChanged?()
-            if self.playing, !self.engine.isRunning {
-                do {
-                    try self.configureSession(preferBluetoothMic: self.currentPreferBluetoothMic)
-                    try self.startEngineIfNeeded()
-                    self.musicPlayer.play()
-                } catch {
-                    self.playing = false
-                    self.onPlaybackError?(error.localizedDescription)
-                }
-            }
-        }
+        DispatchQueue.main.async { [weak self] in self?.recoverAfterRouteEvent() }
     }
 }

@@ -109,6 +109,7 @@ final class PlayerController: ObservableObject {
         audioEngine.onSpectrum = { [weak self] bars in self?.spectrum = bars }
         audioEngine.onTrackFinished = { [weak self] in self?.handleTrackFinished() }
         audioEngine.onRouteChanged = { [weak self] in self?.refreshRouteInfo() }
+        audioEngine.onWarning = { [weak self] message in self?.toastMessage = message }
         audioEngine.onPlaybackError = { [weak self] message in
             guard let self = self else { return }
             self.isPlaying = false
@@ -319,7 +320,7 @@ final class PlayerController: ObservableObject {
                 guard self.loadGeneration == gen else { return }
 
                 _ = await micGrantedTask
-                self.audioEngine.refreshMicChain(preferBluetoothMic: self.preferBluetoothMic)
+                // Pass preferred mic setting without rebuilding graph twice; loadAndPlay builds graph once.
 
                 try self.audioEngine.loadAndPlay(fileURL: localURL, startAt: 0)
                 self.applyAudioParameters()
