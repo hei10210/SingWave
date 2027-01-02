@@ -46,15 +46,19 @@ final class KaraokeAudioEngine: NSObject {
     private var anchorHostTime: TimeInterval = 0
     private var playing = false
     private var loadGeneration: UInt64 = 0
+    private var segmentID: UInt64 = 0
     private var generationLock = NSLock()
 
     private var micConnected = false
     private var tapsInstalled = false
     private var currentPreferBluetoothMic = false
+    private var micGraphFailedOnce = false
     private var currentPitchCents: Float = 0
     private var currentReverbRaw = 0
     private var lastAppliedReverbPresetRaw: Int = -1
     private var isRecoveringGraph = false
+    private var suppressRouteRecoveryUntil: TimeInterval = 0
+    private var lastRecoveryAttemptAt: TimeInterval = 0
 
     var onTrackFinished: (() -> Void)?
     var onMicLevel: ((Float) -> Void)?
@@ -161,6 +165,7 @@ final class KaraokeAudioEngine: NSObject {
         engine.disconnectNodeOutput(musicEQ)
         engine.disconnectNodeOutput(musicGainMixer)
         micConnected = false
+        invalidateScheduledSegments()
 
         let outFmt = stereoOutputFormat()
         engine.mainMixerNode.outputVolume = 1.0
@@ -296,8 +301,13 @@ final class KaraokeAudioEngine: NSObject {
     private func startGraph(fileFormat: AVAudioFormat?, preferMic: Bool) throws {
         if engine.isRunning { engine.stop() }
         musicPlayer.stop()
+        engine.reset()
+        invalidateScheduledSegments()
+        // Ignore session/engine notifications triggered by our own rebuild for a short window.
+        suppressRouteRecoveryUntil = ProcessInfo.processInfo.systemUptime + 1.5
 
-        let micAllowed = preferMic && AVAudioSession.sharedInstance().recordPermission == .granted
+        let micAllowed = preferMic && !micGraphFailedOnce
+            && AVAudioSession.sharedInstance().recordPermission == .granted
         if micAllowed {
             do {
                 try configureSession(preferBluetoothMic: currentPreferBluetoothMic, useMic: true)
@@ -306,12 +316,14 @@ final class KaraokeAudioEngine: NSObject {
                 return
             } catch {
                 engine.stop()
+                engine.reset()
+                micGraphFailedOnce = true
                 // Fallback: keep accompaniment working even if hardware mic route rejects format.
                 try? configureSession(preferBluetoothMic: currentPreferBluetoothMic, useMic: false)
                 rebuildConnections(fileFormat: fileFormat, includeMic: false)
                 do {
                     try rawStartEngine()
-                    onWarning?("麦克风链路暂时不可用，已先播放伴奏（\(Self.friendlyErrorBrief(error))）")
+                    onWarning?("麦克风链路暂时不可用，已先播放伴奏")
                     return
                 } catch {
                     throw error
@@ -333,11 +345,44 @@ final class KaraokeAudioEngine: NSObject {
     }
 
     var isEngineRunning: Bool { engine.isRunning }
+    var hasLoadedFile: Bool { audioFile != nil }
     var isActivelyPlaying: Bool { playing && engine.isRunning }
+
+    private func invalidateScheduledSegments() {
+        generationLock.lock()
+        segmentID &+= 1
+        generationLock.unlock()
+    }
+
+    private func nextSegmentID() -> UInt64 {
+        generationLock.lock()
+        defer { generationLock.unlock() }
+        segmentID &+= 1
+        return segmentID
+    }
+
+    private var currentSegmentID: UInt64 {
+        generationLock.lock()
+        defer { generationLock.unlock() }
+        return segmentID
+    }
+
+    static func shouldFireTrackFinished(
+        segmentID: UInt64,
+        currentSegmentID: UInt64,
+        isPlaying: Bool,
+        position: TimeInterval,
+        duration: TimeInterval
+    ) -> Bool {
+        guard isPlaying, segmentID == currentSegmentID, duration > 0 else { return false }
+        return position >= max(0, duration - 2.0)
+    }
+
     func musicPlayerStopForTest() { musicPlayer.stop() }
 
     func refreshMicChain(preferBluetoothMic: Bool? = nil) {
         if let prefer = preferBluetoothMic { currentPreferBluetoothMic = prefer }
+        micGraphFailedOnce = false
         let wasPlaying = playing
         let pos = currentPosition
         let fmt = audioFile?.processingFormat
@@ -385,6 +430,7 @@ final class KaraokeAudioEngine: NSObject {
 
     private func scheduleSegment(from offset: TimeInterval, gen: UInt64) {
         guard let file = audioFile else { return }
+        let seg = nextSegmentID()
         let sr = file.processingFormat.sampleRate
         let clampedStart = max(0, min(duration, offset))
         let startFrame = AVAudioFramePosition(clampedStart * sr)
@@ -396,7 +442,15 @@ final class KaraokeAudioEngine: NSObject {
                 self.generationLock.lock()
                 let currentGen = self.loadGeneration
                 self.generationLock.unlock()
-                guard gen == currentGen, self.playing else { return }
+                guard gen == currentGen else { return }
+                let pos = self.currentPosition
+                guard Self.shouldFireTrackFinished(
+                    segmentID: seg,
+                    currentSegmentID: self.currentSegmentID,
+                    isPlaying: self.playing && self.engine.isRunning,
+                    position: pos,
+                    duration: self.duration
+                ) else { return }
                 self.playing = false
                 self.anchorPosition = self.duration
                 self.onTrackFinished?()
@@ -409,6 +463,7 @@ final class KaraokeAudioEngine: NSObject {
         anchorPosition = currentPosition
         musicPlayer.pause()
         playing = false
+        invalidateScheduledSegments()
     }
 
     func resume() {
@@ -471,6 +526,7 @@ final class KaraokeAudioEngine: NSObject {
     func stopPlayback() {
         generationLock.lock()
         loadGeneration &+= 1
+        segmentID &+= 1
         generationLock.unlock()
         musicPlayer.stop()
         playing = false
@@ -589,11 +645,23 @@ final class KaraokeAudioEngine: NSObject {
 
     private func recoverAfterRouteEvent() {
         guard !isRecoveringGraph else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        // While engine is running, AVAudioEngine + AVAudioMixerNode handle route & sample-rate
+        // changes automatically. Never stop/rebuild it from its own configuration notifications.
+        guard !engine.isRunning else {
+            onRouteChanged?()
+            return
+        }
         guard playing, audioFile != nil else {
             onRouteChanged?()
             return
         }
+        if now < suppressRouteRecoveryUntil { return }
+        guard now - lastRecoveryAttemptAt > 2.0 else { return }
+
         isRecoveringGraph = true
+        lastRecoveryAttemptAt = now
+        suppressRouteRecoveryUntil = now + 2.0
         defer { isRecoveringGraph = false }
         let pos = currentPosition
         let gen = currentGeneration
@@ -614,15 +682,8 @@ final class KaraokeAudioEngine: NSObject {
     }
 
     @objc private func handleRouteChange(_ note: Notification) {
-        let reason = (note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt) ?? 0
         DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
-            // Ignore override events (e.g. our own forceSpeaker toggle) to avoid feedback loops.
-            if reason == AVAudioSession.RouteChangeReason.override.rawValue {
-                self.onRouteChanged?()
-                return
-            }
-            self.recoverAfterRouteEvent()
+            self?.recoverAfterRouteEvent()
         }
     }
 
@@ -634,6 +695,7 @@ final class KaraokeAudioEngine: NSObject {
             musicPlayer.pause()
             playing = false
             anchorPosition = pos
+            invalidateScheduledSegments()
             DispatchQueue.main.async { [weak self] in self?.onPlaybackInterrupted?() }
         } else if type == .ended {
             let options = (note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt) ?? 0

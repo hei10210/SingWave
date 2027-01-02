@@ -244,7 +244,11 @@ final class PlayerController: ObservableObject {
             updateNowPlayingInfo()
         } else if currentSong != nil {
             userPaused = false
-            // If engine lost state, reload.
+            // If previous load/start failed before a file was loaded, reload full track.
+            guard audioEngine.hasLoadedFile else {
+                Task { await self.startCurrentTrack() }
+                return
+            }
             audioEngine.resume()
             isPlaying = audioEngine.isActivelyPlaying
             updateNowPlayingInfo()
@@ -264,7 +268,8 @@ final class PlayerController: ObservableObject {
     }
 
     private func handleTrackFinished() {
-        guard isPlaying else { return }
+        // Never advance a track that has not actually reached its end.
+        guard isPlaying, !isLoading, duration > 0, position >= duration - 2.5 else { return }
         next()
     }
 
