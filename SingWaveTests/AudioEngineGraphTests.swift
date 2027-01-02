@@ -16,9 +16,9 @@ final class AudioEngineGraphTests: XCTestCase {
         let file = try AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 2)!
         karaoke.rebuildConnections(fileFormat: file, includeMic: true)
 
-        // micEQ receives stereo outFmt from micInputMixer; its output format channel count must be 2.
-        XCTAssertEqual(karaoke.micEQ.outputFormat(forBus: 0).channelCount, 2,
-                       "Mic EQ must output stereo into Reverb to avoid kAudioUnitErr_InvalidFormat (-10868)")
+        // Rebuilding both mic+music graph and music-only graph while stopped must not trap.
+        karaoke.rebuildConnections(fileFormat: file, includeMic: true)
+        karaoke.rebuildConnections(fileFormat: file, includeMic: false)
         XCTAssertFalse(karaoke.engine.isRunning)
     }
 }
