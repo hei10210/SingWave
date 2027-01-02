@@ -271,7 +271,13 @@ final class KaraokeAudioEngine: NSObject {
             throw KaraokeAudioError.sessionFailed("设置音频会话失败：\(error.localizedDescription)")
         }
 
-        try? session.setPreferredIOBufferDuration(0.02)
+        // Select built-in mic BEFORE activation to avoid a second route reconfiguration after start.
+        if micGranted && !preferBluetoothMic, let builtIn = session.availableInputs?.first(where: { $0.portType == .builtInMic }) {
+            try? session.setPreferredInput(builtIn)
+        }
+
+        // Request 5ms hardware I/O buffer (iOS clamps to minimum supported if 5ms is unavailable).
+        try? session.setPreferredIOBufferDuration(0.005)
         do {
             try session.setActive(true, options: .notifyOthersOnDeactivation)
         } catch {
@@ -281,10 +287,15 @@ final class KaraokeAudioEngine: NSObject {
                 throw KaraokeAudioError.sessionFailed("激活音频输出失败：\(error.localizedDescription)")
             }
         }
+    }
 
-        if micGranted && !preferBluetoothMic, let builtIn = session.availableInputs?.first(where: { $0.portType == .builtInMic }) {
-            try? session.setPreferredInput(builtIn)
-        }
+    var latencyStats: (inputMs: Int, outputMs: Int, bufferMs: Int) {
+        let s = AVAudioSession.sharedInstance()
+        return (
+            Int((s.inputLatency * 1000).rounded()),
+            Int((s.outputLatency * 1000).rounded()),
+            Int((s.ioBufferDuration * 1000).rounded())
+        )
     }
 
     private func rawStartEngine() throws {

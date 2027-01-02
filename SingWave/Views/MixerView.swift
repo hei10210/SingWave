@@ -33,6 +33,7 @@ struct MixerView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 header
+                latencyCard
                 eqCard
                 reverbCard
                 gainsCard
@@ -41,6 +42,53 @@ struct MixerView: View {
             .padding(.horizontal, 16)
             .padding(.top, 10)
         }
+    }
+
+    private var latencyCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("人声链路延迟")
+                    .font(.system(size: 15, weight: .bold, design: .rounded))
+                    .foregroundStyle(.white)
+                Spacer()
+                Text("系统计约 \(player.latencyInputMs + player.latencyOutputMs) ms")
+                    .font(.system(size: 14, weight: .semibold, design: .rounded))
+                    .foregroundStyle(Theme.cyan)
+            }
+            HStack(spacing: 10) {
+                latencyStat(title: "麦克风采集", value: "\(player.latencyInputMs) ms")
+                latencyStat(title: "音频缓冲", value: "\(player.latencyBufferMs) ms")
+                latencyStat(title: "系统输出", value: "\(player.latencyOutputMs) ms")
+            }
+            if player.isBluetoothOutput {
+                Text("已压到最低缓冲（目标 5ms，手机内链路约 15ms）。但 iPhone 到蓝牙音箱的 A2DP 传输与编码本身还有约 150–250ms 延迟（系统不计入上方输出数值，也不开放修改）。无线蓝牙做不到 50ms 内出声，需要 50ms 内请接有线音箱/耳机或用 2.4G 接收器。")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.white.opacity(0.55))
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text("非蓝牙输出已避开 A2DP 编码延迟；用有线音箱或耳机可将端到端延迟压到 30–50ms。")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.white.opacity(0.55))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(16)
+        .glassCard(cornerRadius: 24)
+        .onAppear { player.refreshRouteInfo() }
+    }
+
+    private func latencyStat(title: String, value: String) -> some View {
+        VStack(spacing: 4) {
+            Text(value)
+                .font(.system(size: 15, weight: .bold, design: .rounded))
+                .foregroundStyle(Theme.cyan)
+            Text(title)
+                .font(.system(size: 11))
+                .foregroundStyle(.white.opacity(0.5))
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 10)
+        .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 14))
     }
 
     private var footerHint: some View {

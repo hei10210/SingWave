@@ -25,6 +25,9 @@ final class PlayerController: ObservableObject {
     @Published var spectrum: [Float] = Array(repeating: 0.05, count: 14)
     @Published var routeName: String = "扬声器"
     @Published var isBluetoothOutput: Bool = false
+    @Published var latencyInputMs: Int = 0
+    @Published var latencyOutputMs: Int = 0
+    @Published var latencyBufferMs: Int = 0
 
     // Audio parameters (persisted)
     @Published var micBands: [Double] { didSet { audioEngine.setMicEQ(bands: micBands); scheduleSave() } }
@@ -57,6 +60,7 @@ final class PlayerController: ObservableObject {
     private var saveWorkItem: DispatchWorkItem?
     private var remoteCommandsRegistered = false
     private var userPaused: Bool = false
+    private var latencyTick: Int = 0
 
     private static let defaultsKey = "singwave_audio_settings_v1"
 
@@ -265,6 +269,10 @@ final class PlayerController: ObservableObject {
     func refreshRouteInfo() {
         routeName = audioEngine.routeName
         isBluetoothOutput = audioEngine.isBluetoothOutput
+        let s = audioEngine.latencyStats
+        latencyInputMs = s.inputMs
+        latencyOutputMs = s.outputMs
+        latencyBufferMs = s.bufferMs
     }
 
     private func handleTrackFinished() {
@@ -415,6 +423,11 @@ final class PlayerController: ObservableObject {
                         self.position = self.audioEngine.currentPosition
                         if self.duration <= 0, let song = self.currentSong { self.duration = song.duration }
                     }
+                }
+                // Refresh measured route latency about once per second.
+                self.latencyTick = (self.latencyTick + 1) % 30
+                if self.latencyTick == 0 {
+                    self.refreshRouteInfo()
                 }
             }
         }
