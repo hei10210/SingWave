@@ -60,7 +60,20 @@ struct MixerView: View {
                 latencyStat(title: "音频缓冲", value: "\(player.latencyBufferMs) ms")
                 latencyStat(title: "系统输出", value: "\(player.latencyOutputMs) ms")
             }
-            if player.isBluetoothOutput {
+            Toggle(isOn: $player.lowLatencyDirect) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("人声极速直通").font(.system(size: 14, weight: .semibold)).foregroundStyle(.white)
+                    Text("跳过混响/均衡/延时效果器，人声直接进音箱，再省约 20–40ms 处理延迟")
+                        .font(.system(size: 11)).foregroundStyle(.white.opacity(0.5))
+                }
+            }
+            .tint(Theme.cyan)
+            if player.isHFPOutput {
+                Text("注意：当前音箱正走蓝牙通话（HFP）窄带通道，延迟和音质都会变差。请在「我的 → 播放设置」关闭「优先使用蓝牙耳机麦克风」，或点上方路由按钮手动切回蓝牙媒体音箱。")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if player.isBluetoothOutput {
                 Text("已压到最低缓冲（目标 5ms，手机内链路约 15ms）。但 iPhone 到蓝牙音箱的 A2DP 传输与编码本身还有约 150–250ms 延迟（系统不计入上方输出数值，也不开放修改）。无线蓝牙做不到 50ms 内出声，需要 50ms 内请接有线音箱/耳机或用 2.4G 接收器。")
                     .font(.system(size: 12))
                     .foregroundStyle(.white.opacity(0.55))

@@ -178,11 +178,18 @@ final class KaraokeAudioEngine: NSObject {
                 try? engine.inputNode.setVoiceProcessingEnabled(false)
                 engine.connect(engine.inputNode, to: micInputMixer, format: nil)
             }
-            engine.connect(micInputMixer, to: micEQ, format: outFmt)
-            engine.connect(micEQ, to: micReverb, format: outFmt)
-            engine.connect(micReverb, to: micDelay, format: outFmt)
-            engine.connect(micDelay, to: micGainMixer, format: outFmt)
-            engine.connect(micGainMixer, to: engine.mainMixerNode, format: outFmt)
+            if UserDefaults.standard.bool(forKey: "singwave_low_latency_direct") {
+                // Ultra-low-latency direct monitor: skip EQ / Reverb / Delay audio units entirely.
+                engine.disconnectNodeOutput(micInputMixer)
+                engine.connect(micInputMixer, to: micGainMixer, format: outFmt)
+                engine.connect(micGainMixer, to: engine.mainMixerNode, format: outFmt)
+            } else {
+                engine.connect(micInputMixer, to: micEQ, format: outFmt)
+                engine.connect(micEQ, to: micReverb, format: outFmt)
+                engine.connect(micReverb, to: micDelay, format: outFmt)
+                engine.connect(micDelay, to: micGainMixer, format: outFmt)
+                engine.connect(micGainMixer, to: engine.mainMixerNode, format: outFmt)
+            }
             micConnected = true
         }
 
@@ -650,6 +657,17 @@ final class KaraokeAudioEngine: NSObject {
         AVAudioSession.sharedInstance().currentRoute.outputs.contains {
             $0.portType == .bluetoothA2DP || $0.portType == .bluetoothHFP || $0.portType == .bluetoothLE
         }
+    }
+
+    var isHFPOutput: Bool {
+        AVAudioSession.sharedInstance().currentRoute.outputs.contains {
+            $0.portType == .bluetoothHFP
+        }
+    }
+
+    func applyLowLatencyDirectSetting() {
+        guard audioFile != nil else { return }
+        refreshMicChain(preferBluetoothMic: currentPreferBluetoothMic)
     }
 
     // MARK: - Recovery & Notifications

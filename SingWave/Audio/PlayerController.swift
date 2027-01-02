@@ -25,6 +25,7 @@ final class PlayerController: ObservableObject {
     @Published var spectrum: [Float] = Array(repeating: 0.05, count: 14)
     @Published var routeName: String = "扬声器"
     @Published var isBluetoothOutput: Bool = false
+    @Published var isHFPOutput: Bool = false
     @Published var latencyInputMs: Int = 0
     @Published var latencyOutputMs: Int = 0
     @Published var latencyBufferMs: Int = 0
@@ -46,6 +47,7 @@ final class PlayerController: ObservableObject {
     @Published var lyricOffset: Double { didSet { scheduleSave() } }
     @Published var quality: String { didSet { scheduleSave() } }
     @Published var preferBluetoothMic: Bool { didSet { audioEngine.refreshMicChain(preferBluetoothMic: preferBluetoothMic); scheduleSave() } }
+    @Published var lowLatencyDirect: Bool { didSet { audioEngine.applyLowLatencyDirectSetting() } }
     @Published var micMuted: Bool { didSet { applyMicVolume(); scheduleSave() } }
     @Published var clearVoiceMode: Bool { didSet { applyMusicVolume(); scheduleSave() } }
     @Published var forceSpeakerOutput: Bool { didSet { audioEngine.forceSpeaker(forceSpeakerOutput); refreshRouteInfo(); scheduleSave() } }
@@ -87,6 +89,7 @@ final class PlayerController: ObservableObject {
             micMuted = (dict["micMuted"] as? Bool) ?? false
             clearVoiceMode = (dict["clearVoiceMode"] as? Bool) ?? false
             forceSpeakerOutput = (dict["forceSpeakerOutput"] as? Bool) ?? false
+            lowLatencyDirect = (dict["lowLatencyDirect"] as? Bool) ?? false
         } else {
             micBands = Array(repeating: 0, count: 10)
             musicBands = Array(repeating: 0, count: 10)
@@ -107,6 +110,7 @@ final class PlayerController: ObservableObject {
             micMuted = false
             clearVoiceMode = false
             forceSpeakerOutput = false
+            lowLatencyDirect = false
         }
 
         audioEngine.onMicLevel = { [weak self] level in self?.micLevel = level }
@@ -167,7 +171,8 @@ final class PlayerController: ObservableObject {
             "pitchSemitones": pitchSemitones, "reverbPreset": reverbPreset, "reverbMix": reverbMix,
             "delayEnabled": delayEnabled, "delayTime": delayTime, "delayFeedback": delayFeedback, "delayMix": delayMix,
             "lyricOffset": lyricOffset, "quality": quality, "preferBluetoothMic": preferBluetoothMic,
-            "micMuted": micMuted, "clearVoiceMode": clearVoiceMode, "forceSpeakerOutput": forceSpeakerOutput
+            "micMuted": micMuted, "clearVoiceMode": clearVoiceMode, "forceSpeakerOutput": forceSpeakerOutput,
+            "lowLatencyDirect": lowLatencyDirect
         ]
         let item = DispatchWorkItem {
             if let data = try? JSONSerialization.data(withJSONObject: snapshot) {
@@ -269,6 +274,7 @@ final class PlayerController: ObservableObject {
     func refreshRouteInfo() {
         routeName = audioEngine.routeName
         isBluetoothOutput = audioEngine.isBluetoothOutput
+        isHFPOutput = audioEngine.isHFPOutput
         let s = audioEngine.latencyStats
         latencyInputMs = s.inputMs
         latencyOutputMs = s.outputMs

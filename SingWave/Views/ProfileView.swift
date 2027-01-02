@@ -10,10 +10,19 @@ struct ProfileView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                Text("我的")
-                    .font(.system(size: 32, weight: .black, design: .rounded))
-                    .foregroundStyle(.white)
-                    .padding(.top, 4)
+                HStack(alignment: .firstTextBaseline) {
+                    Text("我的")
+                        .font(.system(size: 32, weight: .black, design: .rounded))
+                        .foregroundStyle(.white)
+                    Spacer()
+                    Text("v\(appVersion) (\(appBuild))")
+                        .font(.system(size: 13, weight: .semibold, design: .rounded))
+                        .foregroundStyle(Theme.cyan)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.white.opacity(0.08), in: Capsule())
+                }
+                .padding(.top, 4)
 
                 accountCard
                 backendCard
@@ -245,7 +254,7 @@ struct ProfileView: View {
             HStack {
                 Text("声浪 K 歌").font(.system(size: 14, weight: .semibold)).foregroundStyle(.white.opacity(0.7))
                 Spacer()
-                Text("版本 \(appVersion)").font(.system(size: 13, design: .rounded)).foregroundStyle(.white.opacity(0.5))
+                Text("版本 \(appVersion) (\(appBuild))").font(.system(size: 13, design: .rounded)).foregroundStyle(.white.opacity(0.6))
             }
             Text("QQ 音乐数据链路参考 Folia 播放器实现（musicu 直连 + qq-music-api 后端）")
                 .font(.system(size: 11))
@@ -256,7 +265,11 @@ struct ProfileView: View {
     }
 
     private var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.5"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.6"
+    }
+
+    private var appBuild: String {
+        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "7"
     }
 
     private func currentCacheSizeText() -> String {
